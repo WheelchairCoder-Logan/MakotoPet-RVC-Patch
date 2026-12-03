@@ -9,11 +9,12 @@
   [一线] 闭嘴长段营救: 翻唱失声段同样走 F0 注入重转换, 通过则用翻唱自己的声音接管
   [二线] 原曲补洞兜底: 一线修复后仍失声的段, 用未分离原曲填补
 
-目标 F0 来源优先级(逐窗口配置, 见 songs.json 的 window_src):
-  1) 原唱共识: 两种 extractor 一致帧, 声段内中值平滑
-  2) 伴奏泄漏主唱(lead_ins): 伴奏轨窄带峰追踪, 适用场景需自行确认
-  3) 轮廓搜索(contour_fill): 共识覆盖不足时, 全曲找时长/轮廓/边界最相似的声段,
-     借用其绝对 F0 —— 适合旋律重复的歌曲
+目标 F0 来源(逐窗口配置, 见 songs.json 的 window_src):
+  consensus: 原唱共识(两种 extractor 一致帧, 声段内中值平滑), 强制只用共识帧,
+             覆盖不足也不做轮廓搜索 —— 听感最稳, 默认推荐(鸟之诗判据)
+  lead_ins:  伴奏轨窄带峰追踪, 适用场景需自行确认(确认不是伴奏恒定 pad)
+  不填 + 覆盖>=55%: 原唱共识; 覆盖<55%: 自动轮廓搜索 contour_fill
+             全曲找时长/轮廓/边界最相似的声段借用其绝对 F0(适合旋律重复歌曲)
 
 显存: 禁用 CUDA graph 缓存 + 分段推理 + 阶段间释放, 防长时满载触发驱动 TDR。
 
@@ -219,12 +220,20 @@ def main():
     fills = {}
     for w0, w1 in cfg['windows']:
         a = int(w0*SR16/HOP); b = int(w1*SR16/HOP)
-        if wsrc.get((w0, w1)) == 'lead_ins':
+        src = wsrc.get((w0, w1))
+        if src == 'lead_ins':
             LEAD = lead_f0_curve(rd(cfg['ins']))
             fills[(w0, w1)] = LEAD[a:b].copy()
             print('  窗口 %.1f-%.1fs F0 来源=伴奏泄漏主唱, 覆盖 %.0f%% 中位F0=%.0fHz'
                   % (w0, w1, 100*(LEAD[a:b] > 0).mean(),
                      np.median(LEAD[a:b][LEAD[a:b] > 0]) if (LEAD[a:b] > 0).any() else 0), flush=True)
+            continue
+        if src == 'consensus':
+            # 鸟之诗判据: 强制只用原唱共识帧, 覆盖不足也不做轮廓搜索,
+            # 非共识帧保持 RVC 自带 F0(跳过注入)。这是听感确认最稳的判据。
+            fills[(w0, w1)] = None
+            print('  窗口 %.1f-%.1fs F0 来源=原唱共识(鸟之诗判据, 不轮廓搜索), 覆盖 %.0f%%'
+                  % (w0, w1, 100*(TGT[a:b] > 0).mean()), flush=True)
             continue
         cov = (TGT[a:b] > 0).mean()
         if cov >= 0.55:
