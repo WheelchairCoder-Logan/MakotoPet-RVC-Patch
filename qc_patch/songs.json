@@ -1,0 +1,19 @@
+{
+  "_说明": "每首歌一个条目。路径相对 RVC 根目录(即 bridge.py 所在目录), 也可用绝对路径。windows 为经听感确认的问题窗口(全曲绝对秒), 必填。window_src 指定某窗口的 F0 来源: lead_ins=伴奏泄漏主唱, 不填则走原唱共识/轮廓搜索。补丁脚本只动 windows 内的段, 其余逐样本不变。",
+  "_文件来源": "cover=翻唱人声 *_final.wav; ins=伴奏 *_ins.wav; orig_voc=原唱分离人声 *_patch_orig.wav; raw=未分离原曲 *_input.wav; final=成品输出路径",
+  "_工作流": "1) qc_gate.py <key> 自动检测问题段(会有误报) 2) 听感确认后把窗口写入 windows 3) qc_f0patch.py <key> 执行补丁 4) qc_verify.py <key> 验证效果",
+  "_示例": "以下 song_a 为格式示例, 路径与秒数需替换为你自己的歌曲与听感确认的窗口。删除本示例或改名后使用。",
+  "song_a": {
+    "cover": "bridge_out/<任务id>_final.wav",
+    "ins": "bridge_out/<任务id>_ins.wav",
+    "orig_voc": "bridge_out/<任务id>_patch_orig.wav",
+    "raw": "bridge_out/<任务id>_input.wav",
+    "final": "qc_out/song_a_QC成品.wav",
+    "patched_vocal": "qc_out/qc_vocal_song_a.wav",
+    "report": "qc_out/qc_report_song_a.json",
+    "windows": [[0.0, 0.0]],
+    "window_src": {},
+    "verify_tune": [],
+    "verify_elec": []
+  }
+}
