@@ -5,7 +5,11 @@ __pycache__/
 
 # 运行时产物
 bridge_out/
+pitchfix_cache/
 *.log
+*.bak
+*.bak_*
+*.tmp
 
 # 本地配置与环境
 .env

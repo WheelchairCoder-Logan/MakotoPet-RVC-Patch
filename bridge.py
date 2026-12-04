@@ -71,6 +71,18 @@ DUMP_SEGMENTS = os.environ.get("RVC_DUMP_SEGMENTS", "1") in ("1", "true", "True"
 SEP_MODEL_ID = os.environ.get("RVC_SEP_MODEL", "karaoke-mel-roformer-10.1956")
 SEP_FORMAT   = "wav"
 
+# ---- 音高自动校准（pitchfix）----
+# RVC 人声轨产出后，用音符级判据（GAME MIDI + 原唱频谱谐波仲裁）挑出确定唱错的音，
+# 只在这些位置做局部 PSOLA 重合成，其余样本逐位保留；之后才做原唱兜底混音。
+PITCHFIX         = os.environ.get("RVC_PITCHFIX", "1") in ("1", "true", "True")
+PITCHFIX_LANG    = os.environ.get("RVC_PITCHFIX_LANG", "ja")
+PITCHFIX_GAME    = os.environ.get("RVC_PITCHFIX_GAME_MODEL", "")
+PITCHFIX_PROTECT = os.environ.get("RVC_PITCHFIX_PROTECT", "")
+PITCHFIX_PASSES  = os.environ.get("RVC_PITCHFIX_PASSES", "1")
+PITCHFIX_THREADS = os.environ.get("RVC_PITCHFIX_THREADS", "0")
+PITCHFIX_TIMEOUT = int(os.environ.get("RVC_PITCHFIX_TIMEOUT", "2400"))
+PITCHFIX_CACHE   = os.environ.get("RVC_PITCHFIX_CACHE", os.path.join(now_dir, "pitchfix_cache"))
+
 # ---- 原唱补洞 ----
 # 翻唱 F0=0 且能量相对原唱塌陷时，在成品域用未分离原曲替换该段并等功率淡化。
 # karaoke 人声+伴奏用于翻唱与混音；bs 人声仅作判据参照与混音系数拟合。
@@ -1503,6 +1515,56 @@ def run_task(task_id, in_path, model, f0method, f0_up_key, file_index,
         final = process_stream(vocal_path, model, f0_up_key, f0method, file_index,
                                index_rate, resample_sr, rms_mix_rate, protect,
                                task_id, match_sr=ins_sr)
+
+        # 音高自动校准（pitchfix）：只改确定唱错的音符，其余样本逐位保留。
+        # 输入 = RVC 翻唱人声轨，参照 = 原唱分离人声（优先 bs 分离，更干净）。
+        if PITCHFIX and os.path.exists(final) and os.path.exists(vocal_path):
+            try:
+                with _tasks_lock:
+                    _tasks[task_id]["stage"] = "pitchfix"
+                    _tasks[task_id]["progress"] = 93
+                pf_out = os.path.join(OUT_DIR, task_id + "_pitchfix.wav")
+                pf_worker = os.path.join(now_dir, "pitchfix_worker.py")
+                if not os.path.exists(pf_worker):
+                    raise RuntimeError("缺少 pitchfix_worker.py")
+                orig_ref = patch_orig_path if (patch_orig_path
+                                               and os.path.exists(patch_orig_path)) else vocal_path
+                pfcmd = [RUNTIME_PYTHON, "-I", pf_worker,
+                         "--cover=" + final,
+                         "--orig-vocal=" + orig_ref,
+                         "--out=" + pf_out,
+                         "--report=" + os.path.join(OUT_DIR, task_id + "_pitchfix.json"),
+                         "--json=" + os.path.join(OUT_DIR, task_id + "_pitchfix_status.json"),
+                         "--cache-dir=" + PITCHFIX_CACHE,
+                         "--lang=" + PITCHFIX_LANG,
+                         "--passes=" + str(PITCHFIX_PASSES),
+                         "--threads=" + str(PITCHFIX_THREADS)]
+                if PITCHFIX_GAME:
+                    pfcmd.append("--game-model=" + PITCHFIX_GAME)
+                if PITCHFIX_PROTECT:
+                    pfcmd.append("--protect=" + PITCHFIX_PROTECT)
+                pfenv = os.environ.copy()
+                pfenv["PATH"] = os.path.join(now_dir, "runtime") + os.pathsep + pfenv.get("PATH", "")
+                pfr = subprocess.run(pfcmd, capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace",
+                                     cwd=now_dir, env=pfenv, timeout=PITCHFIX_TIMEOUT)
+                logging.info("pitchfix worker: %s", (pfr.stdout or "").strip()[-700:])
+                if pfr.returncode == 0 and os.path.exists(pf_out):
+                    final = pf_out
+                    logging.info("PITCHFIX ready -> %s", os.path.basename(pf_out))
+                    try:
+                        _st = json.load(open(os.path.join(
+                            OUT_DIR, task_id + "_pitchfix_status.json"), encoding="utf8"))
+                        logging.info("PITCHFIX stats: fixes=%s pct=%s%% sec=%ss cached=%s",
+                                     _st.get("fixes"), _st.get("pct"),
+                                     _st.get("sec"), _st.get("cached"))
+                    except Exception:
+                        pass
+                else:
+                    logging.warning("pitchfix 未产出，保持原翻唱轨: %s",
+                                    (pfr.stderr or "").strip()[-400:])
+            except Exception as e:
+                logging.warning("pitchfix 异常（保持原翻唱轨）: %s", e)
 
         # 原唱补洞：worker 内部混音 + 成品域原曲替换
         if ORIG_PATCH and patch_orig_path and os.path.exists(patch_orig_path) and ins_name:

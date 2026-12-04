@@ -43,3 +43,15 @@ MIT License
 PySimpleGUI
 https://github.com/PySimpleGUI/PySimpleGUI/blob/master/license.txt
 LPGLv3 License
+
+GAME (Generative Adaptive MIDI Extractor)
+https://github.com/openvpi/GAME/blob/main/LICENSE
+MIT License
+
+psola (Praat TD-PSOLA wrapper)
+https://github.com/maxrmorrison/psola/blob/main/LICENSE
+MIT License
+
+onnxruntime
+https://github.com/microsoft/onnxruntime/blob/main/LICENSE
+MIT License

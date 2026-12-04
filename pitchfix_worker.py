@@ -1,0 +1,273 @@
+# -*- coding: utf-8 -*-
+"""pitchfix_worker.py —— 桌宠音高自动校准 worker（独立进程）
+
+由 bridge.py 在 RVC 转换出翻唱人声之后、原唱补洞混音之前调用。
+独立进程隔离 RMVPE/ONNX 的显存与全局状态，不污染 bridge 主进程。
+
+链路：
+  原唱人声 --GAME x N(合并)--> 音符级 MIDI
+  翻唱人声 --RMVPE--> F0 --> 频谱谐波仲裁 --> 局部 PSOLA（其余样本逐位保留）
+
+GAME 的 D3PM 采样带随机性：同一段音频两次可能得到 183 / 186 个音符，
+边界也会漂移十几毫秒，偶尔漏掉某个音。这里默认跑 2 遍并按时间轴合并，
+把音符固定进缓存——同一首原曲之后走缓存，结果完全可复现。
+
+用法：
+  runtime/python.exe -I pitchfix_worker.py --cover=翻唱.wav --orig-vocal=原唱人声.wav \
+      --out=校准.wav --report=report.json [--cache-dir=...] [--passes=2] \
+      [--lang=ja] [--game-model=...] [--protect="a-b,c-d"] [--json=status.json]
+
+退出码 0 且 out 存在 = 已校准；退出码 0 且 out 不存在 = 无需修改。
+"""
+import os
+import sys
+import json
+import time
+import argparse
+import hashlib
+import importlib.util
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('--cover', required=True)
+    p.add_argument('--orig-vocal', required=True)
+    p.add_argument('--out', required=True)
+    p.add_argument('--report', default='')
+    p.add_argument('--json', default='')
+    p.add_argument('--cache-dir', default=os.path.join(HERE, 'pitchfix_cache'))
+    p.add_argument('--lang', default='ja')
+    p.add_argument('--game-model', default='')
+    p.add_argument('--protect', default='')
+    p.add_argument('--device', default='cuda')
+    p.add_argument('--passes', type=int, default=1, help='GAME 提取遍数（2 更稳但耗时翻倍）')
+    p.add_argument('--threads', type=int, default=0,
+                   help='GAME CPU 线程上限，0=自动（核数//3，上限8，负载高时减半）')
+    p.add_argument('--min-dur', type=float, default=8.0, help='短于该秒数直接跳过')
+    p.add_argument('--pitch-tol', type=float, default=60.0)
+    p.add_argument('--max-shift', type=float, default=700.0)
+    p.add_argument('--min-support', type=float, default=0.55)
+    p.add_argument('--support-ratio', type=float, default=0.85)
+    p.add_argument('--cover-peak', type=float, default=0.45)
+    args, _ = p.parse_known_args()      # 未知参数忽略，避免上游透传导致崩溃
+    return args
+
+
+ARGS = parse_args()                     # 先解析参数，再导入重型依赖
+
+
+def load_core():
+    path = os.path.join(HERE, 'pitchfix', 'pitchfix.py')
+    if not os.path.isfile(path):
+        raise SystemExit('missing pitchfix/pitchfix.py')
+    spec = importlib.util.spec_from_file_location('pitchfix_core', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def file_key(path, extra):
+    """内容指纹：时长 + 分帧 RMS 包络（粗量化）。
+
+    不用整文件字节哈希——分离模型在不同显存路径下可能产生浮点末位差异，
+    会让同一首歌每次都被判成"新歌"，白白重跑几分钟。包络指纹只反映
+    "是不是同一段音频"，对不可闻的数值抖动不敏感。
+    """
+    import numpy as np
+    import soundfile as sf
+    info = sf.info(path)
+    dur = round(float(info.duration), 1)
+    x, sr = sf.read(path, dtype='float32', always_2d=True)
+    x = x.mean(1)
+    n = 64
+    seg = np.array_split(x, n) if len(x) >= n else [x]
+    env = [float(np.sqrt(np.mean(s.astype(np.float64) ** 2)) if len(s) else 0.0) for s in seg]
+    env = np.round(np.array(env) * 20).astype(int)      # 0.05 精度，抗浮点抖动
+    h = hashlib.sha1()
+    h.update(('%d|%d|' % (dur, int(sr))).encode())
+    h.update(env.tobytes())
+    h.update(extra.encode('utf-8'))
+    return h.hexdigest()[:16]
+
+
+def merge_passes(passes):
+    """多遍音符按时间轴合并：重叠 >60% 视为同一音符，音高取中位。"""
+    import numpy as np
+    flat = []
+    for notes in passes:
+        for o in notes:
+            flat.append((o['t0'], o['t1'], o['hz']))
+    flat.sort(key=lambda r: (r[0], -(r[1] - r[0])))
+    merged = []
+    for t0, t1, hz in flat:
+        dur = max(1e-6, t1 - t0)
+        hit = None
+        for m in merged:
+            ov = min(t1, m['t1']) - max(t0, m['t0'])
+            if ov > 0.6 * min(dur, m['t1'] - m['t0']):
+                hit = m
+                break
+        if hit is None:
+            merged.append({'t0': t0, 't1': t1, 'hz': hz, 'hs': [hz]})
+        else:
+            hit['hs'].append(hz)
+            if dur > (hit['t1'] - hit['t0']):
+                hit['t0'], hit['t1'] = t0, t1
+    out = []
+    for m in merged:
+        hz = float(np.median(m['hs']))
+        out.append({'t0': round(m['t0'], 3), 't1': round(m['t1'], 3),
+                    'hz': hz, 'midi': float(69 + 12 * np.log2(hz / 440.0))})
+    return out
+
+
+def write_status(ok, **kw):
+    if not ARGS.json:
+        return
+    try:
+        rec = {'ok': ok, 't': time.strftime('%H:%M:%S')}
+        rec.update(kw)
+        with open(ARGS.json, 'w', encoding='utf8') as f:
+            json.dump(rec, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def lower_priority():
+    """把本进程降到低于正常优先级，GAME 的 CPU 推理不抢占前台应用。"""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        k.SetPriorityClass.restype = ctypes.c_int
+        k.GetPriorityClass.argtypes = [ctypes.c_void_p]
+        k.GetPriorityClass.restype = ctypes.c_uint
+        h = k.GetCurrentProcess()
+        BELOW_NORMAL = 0x00004000
+        if k.SetPriorityClass(h, BELOW_NORMAL):
+            print('[pitchfix] priority -> below normal (0x%x)'
+                  % k.GetPriorityClass(h), flush=True)
+        else:
+            print('[pitchfix] priority set failed', flush=True)
+    except Exception as e:
+        print('[pitchfix] priority set skipped: %s' % e, flush=True)
+
+
+def main():
+    t0 = time.time()
+    lower_priority()
+    if ARGS.threads and ARGS.threads > 0:
+        os.environ['PITCHFIX_THREADS'] = str(ARGS.threads)
+    cover, orig, out = ARGS.cover, ARGS.orig_vocal, ARGS.out
+
+    for p, label in ((cover, 'cover'), (orig, 'orig-vocal')):
+        if not os.path.isfile(p):
+            print('[pitchfix] missing %s: %s' % (label, p), flush=True)
+            write_status(False, reason='missing-%s' % label)
+            return 1
+
+    import soundfile as sf
+    dur = float(sf.info(cover).duration)
+    if dur < ARGS.min_dur:
+        print('[pitchfix] too short (%.1fs), skip' % dur, flush=True)
+        write_status(True, skipped='too-short', dur=round(dur, 1))
+        return 0
+
+    core = load_core()
+
+    gm = ARGS.game_model
+    if not gm:
+        try:
+            gm = core.find_game_model(None)
+        except SystemExit:
+            gm = ''
+    key = file_key(orig, '%s|%s|p%d' % (ARGS.lang,
+                                        os.path.basename(gm) if gm else 'auto',
+                                        ARGS.passes))
+    os.makedirs(ARGS.cache_dir, exist_ok=True)
+    cache = os.path.join(ARGS.cache_dir, 'notes_%s.json' % key)
+
+    if os.path.isfile(cache):
+        print('[pitchfix] notes cache hit: %s' % os.path.basename(cache), flush=True)
+        cached = True
+    else:
+        if not gm:
+            print('[pitchfix] no GAME model found', flush=True)
+            write_status(False, reason='no-game-model')
+            return 1
+        print('[pitchfix] first run: extracting notes x%d (one-time, 2-8 min)'
+              % max(1, ARGS.passes), flush=True)
+        try:
+            g = core.GameExtractor(gm)
+            x = core.rd(orig, g.sr)
+            passes = []
+            for i in range(max(1, ARGS.passes)):
+                passes.append(g.extract(x, lang=ARGS.lang))
+                print('[pitchfix] pass %d/%d: %d notes'
+                      % (i + 1, max(1, ARGS.passes), len(passes[-1])), flush=True)
+            notes = merge_passes(passes)
+            with open(cache, 'w', encoding='utf8') as f:
+                json.dump(notes, f, ensure_ascii=False)
+            print('[pitchfix] merged %d notes -> %s'
+                  % (len(notes), os.path.basename(cache)), flush=True)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            write_status(False, reason='game-failed', err=str(e)[:300])
+            return 1
+        cached = False
+
+    report = ARGS.report or os.path.join(os.path.dirname(out), '_pitchfix_report.json')
+    extra = ['--device', ARGS.device,
+             '--pitch-tol', str(ARGS.pitch_tol),
+             '--max-shift', str(ARGS.max_shift),
+             '--min-support', str(ARGS.min_support),
+             '--support-ratio', str(ARGS.support_ratio),
+             '--cover-peak', str(ARGS.cover_peak),
+             '--notes-cache', cache]
+    if gm:
+        extra += ['--game-model', gm]
+    if ARGS.protect:
+        extra += ['--protect', ARGS.protect]
+
+    print('[pitchfix] calibrating %.1fs (lang=%s)' % (dur, ARGS.lang), flush=True)
+    try:
+        info = core.calibrate(cover=cover, out=out, orig_vocal=orig, report=report,
+                              lang=ARGS.lang, extra=extra) or {}
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        write_status(False, reason='exception', err=str(e)[:300])
+        return 1
+
+    fixes = len(info.get('fixed') or [])
+    pct = float(info.get('changed_frames_pct') or 0.0)
+    tm = info.get('timing') or {}
+    if tm:
+        print('[pitchfix] timing: %s'
+              % ' '.join('%s=%.1fs' % (k, v) for k, v in tm.items()), flush=True)
+
+    # 没有任何修正时不留输出，让 bridge 继续用原始翻唱轨（避免无谓重采样）
+    if fixes == 0 and os.path.exists(out):
+        try:
+            os.remove(out)
+        except Exception:
+            pass
+        print('[pitchfix] no confident wrong note, keep original cover', flush=True)
+        write_status(True, fixes=0, sec=round(time.time() - t0, 1), cached=cached)
+        return 0
+
+    print('[pitchfix] done: %d notes fixed, %.2f%% frames shifted, %.1fs'
+          % (fixes, pct, time.time() - t0), flush=True)
+    write_status(True, fixes=fixes, pct=round(pct, 2),
+                 sec=round(time.time() - t0, 1), cached=cached)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

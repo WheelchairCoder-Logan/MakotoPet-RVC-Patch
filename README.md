@@ -19,6 +19,7 @@
 | 原唱补洞段数（Cry For Me 30s） | 28 段 / 2.87s，误伤 0 |
 | 原唱补洞段数（Bad Apple 30s） | 17 段 / 0.84s，误伤 0 |
 | 端到端成品一致性 | 补洞段与确认版逐样本相关系数 1.0000 |
+| 音符级音准（pitchfix，桌宠实测） | 549 音符修正 25 个、变调帧 2.25%；<100 音分 90.4% → 93.0% |
 
 ![训练音域实测分布](assets/训练音域实测分布.png)
 
@@ -63,7 +64,14 @@ RVC 翻唱在高音区有三类典型翻车：
 
 对照人声来自 `vocals-bs-roformer-368` 的分离结果，仅用于判据能量参照与混音系数拟合，**不作为补洞素材**（换成原曲或 karaoke 人声都会让补洞段位大幅漂移）。
 
-详细原理见 [`docs/02-方案原理.md`](docs/02-方案原理.md)。
+### 第三步：音符级音高校准（全自动）
+
+前两步之后仍有少量「唱出来了但音高不对」的音。这一步用 GAME 的音符级 MIDI 作为参照，
+配合频谱谐波仲裁找出确定唱错的音，只在这些位置做局部 PSOLA 变调，
+其余样本逐位保留。详见下方「音高自动校准」一节。
+
+前两步的原理见 [`docs/02-方案原理.md`](docs/02-方案原理.md)，
+第三步的判据与阈值见 [`docs/06-音高自动校准.md`](docs/06-音高自动校准.md)。
 
 ---
 
@@ -86,6 +94,67 @@ runtime\python.exe qc_patch\qc_verify.py <song_key>     :: 验证前后音高/�
 
 歌曲路径、问题窗口、F0 来源在 `qc_patch/songs.json` 配置（仓库内为示例条目，需替换为你自己的歌曲）。完整说明见 [`qc_patch/README.md`](qc_patch/README.md)。
 
+> 与 pitchfix 的关系：两者都会改音高，但 QC 只动 `songs.json` 声明的窗口，pitchfix 只动
+> 有强证据的音符。同时启用时顺序为 **QC → pitchfix**，由 pitchfix 做最终裁决。
+
+---
+
+## 音高自动校准（pitchfix，默认开启）
+
+这是**全自动**的一环：不需要事先知道哪里唱错，也不用人耳标注窗口。
+RVC 人声轨产出后，先用音符级判据找出**确定唱错**的音，只在这些位置做局部重合成，
+其余样本逐位保留；之后才进入原唱兜底混音。
+
+![pitchfix 管线与判据](assets/pitchfix_管线与判据.png)
+
+> 上行是主链：原唱分离人声 → GAME 音符转录 → 谐波仲裁 → 局部 TD-PSOLA → 校准人声；
+> 下行是翻唱侧 F0 的来源，两路在「谐波仲裁」汇合。仲裁比较两侧的谐波总支撑，
+> **证据不足一律不改**，所以这一环不会像整段替换那样改坏唱对的地方。
+
+- **判据用音符，不用逐帧 F0**：`GAME`（openvpi，MIT，官方 ONNX）把原唱转录成音符级 MIDI
+  （音高 + 边界 + 时长）。逐帧 F0 会被亚谐波、八度跳变污染，音符级在音乐上自洽。
+- **频谱二次仲裁**：GAME 在长音/双声部处会抓错声部，用「两侧谐波总支撑」比较判断
+  到底 GAME 对还是翻唱对；证据不足就不改（宁可漏，不可改坏）。
+- **局部重合成**：只对需要变调的区间做 TD-PSOLA（保留 formant 与颤音），
+  前后各留 200ms 仅作基音标记定位，只回写内区，两侧 12ms 交叉淡化。
+  未命中的区间与原始翻唱**逐样本一致**。
+- **GAME 多遍合并**：D3PM 采样有随机性（同一段两次会得到 183 / 186 个音符），
+  默认跑 1 遍（约 2.5–3 分钟）；`--passes 2` 会按时间轴合并后写入缓存，更稳但耗时翻倍。
+  同一首原曲之后完全走缓存、结果可复现。
+- **与 QC 补丁的分工**：两者都改音高，但作用域不重叠——`qc_patch/` 只动 `songs.json` 里
+  声明的窗口（听感确认过），pitchfix 只动有强证据的音符（全曲自动）。同时启用时执行顺序为
+  **QC → pitchfix**，让音符级判据做最终裁决；不需要 QC 时把 `qc_patch/` 移出即可，bridge 会跳过。
+
+![pitchfix 实测收益](assets/pitchfix_实测收益.png)
+
+> 桌宠端到端一次翻唱（CryForMe，5:03）：549 个音符中 25 个被判为唱错并修正，变调帧占 2.25%，
+> 局部重合成 21 块。音符 <50 音分占比 85.9% → 87.5%，<100 音分 90.4% → 93.0%。
+> 右侧为同一段 60 秒音频的音符提取耗时：固定 2 线程 88s → 自适应 8 线程 34s。
+
+```bat
+:: 已在 bridge.py 内自动调用，无需手动执行。独立使用：
+runtime\python.exe pitchfix_worker.py --cover=翻唱.wav --orig-vocal=原唱人声.wav ^
+    --out=校准.wav --report=report.json [--passes=2] [--lang=ja] [--protect="a-b"]
+```
+
+环境变量（可选）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RVC_PITCHFIX` | `1` | 0 关闭该环节 |
+| `RVC_PITCHFIX_LANG` | `ja` | GAME 语言：`ja` `zh` `en` `yue` |
+| `RVC_PITCHFIX_GAME_MODEL` | 自动查找 | GAME ONNX 目录（含 `encoder.onnx`） |
+| `RVC_PITCHFIX_PROTECT` | 空 | 永不修改的区间，如 `199.03-199.66` |
+| `RVC_PITCHFIX_PASSES` | `1` | GAME 提取遍数；`2` 更稳但耗时翻倍 |
+| `RVC_PITCHFIX_THREADS` | `0` | GAME CPU 线程；0=自动（核数//3，上限 8，负载高时减半） |
+| `RVC_PITCHFIX_TIMEOUT` | `2400` | worker 超时（秒） |
+| `RVC_PITCHFIX_CACHE` | `pitchfix_cache/` | 音符缓存目录 |
+
+首次处理一首新歌需要提取音符（5:03 的歌约 2.5-3 分钟；worker 跑在 Below Normal 优先级，不会卡前台），之后走缓存约 18 秒。
+模型放 `assets/pitchfix_game/medium/GAME-1.0.3-medium-onnx/`，完整说明见
+[`pitchfix/README.md`](pitchfix/README.md)，判据与阈值详解见
+[`docs/06-音高自动校准.md`](docs/06-音高自动校准.md)。
+
 ---
 
 ## 文件说明
@@ -96,9 +165,11 @@ runtime\python.exe qc_patch\qc_verify.py <song_key>     :: 验证前后音高/�
 | `orig_patch_worker.py` | 独立补洞进程：成品域混音 + 塌陷段原曲替换 + 等功率淡化 |
 | `separate_worker.py` | 独立人声分离进程 |
 | `qc_patch/` | 事后 QC 音高补丁：F0 注入重转换 + 跑调/电音/闭嘴检测 + 显存守护（可选增强） |
+| `pitchfix_worker.py` | 音高自动校准进程：音符级判据 + 频谱仲裁 + 局部 PSOLA（bridge 自动调用） |
+| `pitchfix/` | 校准核心与说明：GAME 音符提取、仲裁判据、PSOLA 局部重合成 |
 | `启动.bat` | Windows 启动脚本 |
-| `docs/` | 问题诊断、方案原理、训练素材分析、集成指南 |
-| `assets/` | 图表（PNG），不含音频 |
+| `docs/` | 问题诊断、方案原理、训练素材分析、QC 补丁、音高自动校准、集成指南 |
+| `assets/` | 图表（PNG）：音域分布、分离对比、pitchfix 管线与实测，不含音频 |
 | `video/` | B 站视频脚本（录屏配音版）与分镜表 |
 
 ---
@@ -108,8 +179,9 @@ runtime\python.exe qc_patch\qc_verify.py <song_key>     :: 验证前后音高/�
 本补丁是 RVC 推理服务的**替换式增强**，不是独立可执行文件。
 
 1. 准备一份可运行的 RVC 环境（含 `runtime/`、`infer/`、`configs/`、`tools/`、`i18n/`、`ffmpeg.exe`）。
-2. 用本仓库的 `bridge.py`、`orig_patch_worker.py`、`separate_worker.py`、`启动.bat` 覆盖对应文件。
-3. 按 `docs/04-集成与配置.md` 放置模型权重与索引，配置环境变量。
+2. 用本仓库的 `bridge.py`、`orig_patch_worker.py`、`separate_worker.py`、`pitchfix_worker.py`、
+   `pitchfix/`（整个目录）、`启动.bat` 覆盖/放入对应位置。
+3. 按 `docs/04-集成与配置.md` 放置模型权重与索引（含 pitchfix 用的 GAME ONNX），配置环境变量。
 4. 双击 `启动.bat`，服务默认监听 `127.0.0.1:5050`。
 
 完整步骤与配置项见 [`docs/04-集成与配置.md`](docs/04-集成与配置.md)。

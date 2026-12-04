@@ -113,44 +113,58 @@ def consensus_f0(orig16, rmvpe):
     return sm
 
 
-def contour_fill(TGT, w0, w1, exclusion=2.0):
+def contour_fill(TGT, w0, w1, ORIG_F0=None, exclusion=2.0):
     """窗口共识覆盖不足时: 全曲搜索相似旋律声段, 借用其绝对 F0。
-    候选=窗口外的连续声段; 打分=时长接近 + 与窗口已有共识帧轮廓相关 + 边界衔接。"""
+    v2 修复: 候选池改用原唱人声RMVPE连续段(共识F0覆盖低会把相似段切碎, 导致选错),
+    并加绝对音高硬约束(候选音高须与目标上下文音高接近±200¢),
+    否则会出现借用段音高比目标高4-5半音、重转换唱成低八度的问题。"""
     N = len(TGT); a = int(w0*SR16/HOP); b = int(w1*SR16/HOP)
     need = b - a
     ref = TGT[a:b]; ref = ref[ref > 0]
     ctx = np.concatenate([TGT[max(0, a-int(2*SR16/HOP)):a], TGT[b:b+int(2*SR16/HOP)]])
     ctx = ctx[ctx > 0]
-    ctx_m = float(np.median(ctx)) if len(ctx) else 0.0
+    ctx_m = float(np.median(ctx)) if len(ctx) else (float(np.median(ref)) if len(ref) else 0.0)
+    pool = ORIG_F0 if ORIG_F0 is not None else TGT   # 候选池用原唱人声F0
     cands = []; i = 0
     ex = int(exclusion*SR16/HOP)
     while i < N:
-        if TGT[i] <= 0: i += 1; continue
+        if pool[i] <= 0: i += 1; continue
         j = i
-        while j < N and TGT[j] > 0: j += 1
+        while j < N and pool[j] > 0: j += 1
         if j-i >= 5 and not (i < b+ex and j > a-ex):
             cands.append((i, j))
         i = j
+    r = np.interp(np.linspace(0,1,32), np.linspace(0,1,len(ref)), ref) if len(ref)>=10 else None
     best, bs = None, 1e9
     for (i, j) in cands:
         dur_ratio = (j-i)/max(1, need)
         if not (0.4 <= dur_ratio <= 2.5): continue
-        seg = TGT[i:j]
-        s = 0.0
-        s += abs(np.log(dur_ratio))
-        if len(ref) >= 10:
-            r = np.interp(np.linspace(0, 1, 32), np.linspace(0, 1, len(ref)), ref)
-            q = np.interp(np.linspace(0, 1, 32), np.linspace(0, 1, len(seg)), seg)
-            s += -np.corrcoef(np.log(r), np.log(q))[0, 1]
+        # 轮廓: 优先共识帧, 缺口用原唱人声F0补
+        seg_t = TGT[i:j].astype(float); seg_o = pool[i:j].astype(float)
+        seg = np.where(seg_t > 0, seg_t, seg_o)
+        seg = seg[seg > 0]
+        if len(seg) < 10: continue
+        segmed = float(np.median(seg))
+        # 硬约束: 候选音高须接近目标上下文(±200¢)
+        if ctx_m > 0 and abs(1200*np.log2(segmed/ctx_m)) > 200: continue
+        s = abs(np.log(dur_ratio))
+        if r is not None:
+            q = np.interp(np.linspace(0,1,32), np.linspace(0,1,len(seg)), seg)
+            s += -np.corrcoef(np.log(r), np.log(q))[0,1]
         if ctx_m > 0:
             s += abs(np.log2(seg[0]/ctx_m))*0.5 + abs(np.log2(seg[-1]/ctx_m))*0.5
         if s < bs: bs, best = s, (i, j)
     if best is None: return ref if len(ref) else np.zeros(need)
     i, j = best
-    seg = TGT[i:j]
+    seg_t = TGT[i:j].astype(float); seg_o = pool[i:j].astype(float)
+    seg = np.where(seg_t > 0, seg_t, seg_o)
+    idx = np.where(seg > 0)[0]
+    seg = seg[idx[0]:idx[-1]+1]
+    id2 = np.where(seg > 0)[0]
+    seg = np.interp(np.arange(len(seg)), id2, seg[id2])
     out = np.interp(np.linspace(0, need-1, need), np.linspace(0, len(seg)-1, len(seg)), seg)
-    print('    [轮廓搜索] 借用 %.1f-%.1fs 声段(F0 %.0f-%.0fHz) score=%.2f' % (
-        i*HOP/SR16, j*HOP/SR16, seg.min(), seg.max(), bs), flush=True)
+    print('    [轮廓搜索] 借用 %.1f-%.1fs 声段(F0 %.0f-%.0fHz, 目标上下文%.0fHz) score=%.2f' % (
+        i*HOP/SR16, j*HOP/SR16, seg.min(), seg.max(), ctx_m, bs), flush=True)
     return out
 
 
@@ -215,6 +229,8 @@ def main():
     orig16 = rd(cfg['orig_voc'], SR16)
     TGT = consensus_f0(orig16, _m)
     np.save(os.path.join(OUT, '_f0_target_%s.npy' % key), TGT)
+    # 原唱人声RMVPE: 供 contour_fill 构造候选池(共识F0覆盖低会切碎相似段)
+    ORIG_F0 = np.asarray(safe_infer(_m, orig16, thred=0.03))
 
     wsrc = cfg.get('window_src', {})
     fills = {}
@@ -240,7 +256,7 @@ def main():
             fills[(w0, w1)] = None
             print('  窗口 %.1f-%.1fs 共识覆盖 %.0f%%, 直接用原唱共识' % (w0, w1, cov*100), flush=True)
         else:
-            fills[(w0, w1)] = contour_fill(TGT, w0, w1)
+            fills[(w0, w1)] = contour_fill(TGT, w0, w1, ORIG_F0)
             print('  窗口 %.1f-%.1fs 共识覆盖 %.0f%%, 轮廓搜索补全' % (w0, w1, cov*100), flush=True)
 
     from configs.config import Config
@@ -357,7 +373,7 @@ def main():
             w0 = s*HOP/SR16; w1 = e*HOP/SR16
             a = s; b = e
             covg = (TGT[a:b] > 0).mean()
-            fill = None if covg >= 0.55 else contour_fill(TGT, w0, w1)
+            fill = None if covg >= 0.55 else contour_fill(TGT, w0, w1, ORIG_F0)
             data, s0 = reconvert(w0, w1, fill, src44)
             if data is None:
                 rescue_fail.append((s, e)); continue
