@@ -523,7 +523,10 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
             if len(ov) >= 3:
                 om = float(np.median(ov))
                 co = abs(float(cents(cv, om)))
-                if co < 50 and abs(cf) > 100:
+                # GAME 目标相对「原唱」的偏差，而不是相对翻唱的 cf。
+                # 16s 处 cf 只有 -64，但 GAME 比原唱高 66cents，旧判据漏掉了。
+                cg = abs(float(cents(o['hz'], om)))
+                if co < 50 and cg > 50:
                     d = _rej(o, 'already-matches-orig', cv=cv, cf=cf)
                     d['orig_hz'] = round(om, 1)
                     d['orig_dev'] = round(co, 1)
