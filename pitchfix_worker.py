@@ -224,6 +224,7 @@ def main():
 
     report = ARGS.report or os.path.join(os.path.dirname(out), '_pitchfix_report.json')
     extra = ['--device', ARGS.device,
+             '--rvc-root', HERE,          # worker 与 RVC 根同级，不依赖 cwd
              '--pitch-tol', str(ARGS.pitch_tol),
              '--max-shift', str(ARGS.max_shift),
              '--min-support', str(ARGS.min_support),

@@ -49,7 +49,8 @@ DEFAULT_GAME_MODELS = [
 RVC_CANDIDATES = [
     os.environ.get('RVC_ROOT', ''),
     os.getcwd(),
-    os.path.join(HERE, '..', 'RVC'),
+    os.path.dirname(HERE),                 # pitchfix/ 的上一级即 RVC 根
+    os.path.join(HERE, '..', '..'),        # 兼容 pitchfix 放在子目录里的布局
 ]
 
 
