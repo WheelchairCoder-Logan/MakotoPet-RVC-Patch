@@ -1628,6 +1628,16 @@ def run_task(task_id, in_path, model, f0method, f0_up_key, file_index,
         except Exception: pass
 
 
+@app.route("/", methods=["GET", "HEAD"])
+@app.route("/web", methods=["GET", "HEAD"])
+def web_ui():
+    """自包含网页入口：无需桌宠本体，浏览器直接翻唱。"""
+    p = os.path.join(now_dir, "web", "index.html")
+    if not os.path.isfile(p):
+        return "web/index.html not found", 404
+    return send_file(p, mimetype="text/html")
+
+
 @app.route("/models", methods=["GET", "HEAD"])
 def models():
     try:
@@ -2521,4 +2531,14 @@ if __name__ == "__main__":
         logging.info("model %s preloaded, ready.", DEFAULT_MODEL)
     except Exception as e:
         logging.warning("preload failed: %s", e)
+    if os.environ.get("RVC_OPEN_BROWSER", "0") in ("1", "true", "True"):
+        import threading, webbrowser
+        def _open_web_ui():
+            time.sleep(45)
+            try:
+                webbrowser.open("http://127.0.0.1:5050/")
+            except Exception:
+                pass
+        threading.Thread(target=_open_web_ui, daemon=True).start()
+        logging.info("web UI will open in browser after 45s")
     app.run(host="127.0.0.1", port=5050, threaded=True)

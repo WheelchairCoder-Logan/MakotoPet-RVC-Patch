@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MakotoPet 一键翻唱</title>
+<style>
+  :root { --bg:#f5f7fa; --card:#fff; --line:#e3e8ef; --text:#1f2937; --muted:#6b7280; --brand:#2563eb; --brand-dark:#1d4ed8; --ok:#059669; --err:#dc2626; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }
+  .wrap { max-width:760px; margin:0 auto; padding:32px 20px 60px; }
+  header { margin-bottom:24px; }
+  h1 { font-size:26px; margin:0 0 6px; letter-spacing:-.3px; }
+  header p { margin:0; color:var(--muted); font-size:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:22px; margin-bottom:18px; box-shadow:0 1px 3px rgba(16,24,40,.04); }
+  .drop { border:2px dashed #cbd5e1; border-radius:12px; padding:34px 20px; text-align:center; color:var(--muted); cursor:pointer; transition:.18s; background:#fbfcfe; }
+  .drop:hover,.drop.over { border-color:var(--brand); background:#eff6ff; color:var(--brand); }
+  .drop strong { display:block; color:var(--text); font-size:16px; margin-bottom:4px; }
+  .fileinfo { margin-top:12px; font-size:14px; color:var(--muted); min-height:22px; }
+  .fileinfo b { color:var(--text); }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px 22px; margin-top:20px; }
+  label { display:block; font-size:13px; color:var(--muted); }
+  label .v { float:right; color:var(--text); font-variant-numeric:tabular-nums; }
+  select,input[type=range] { width:100%; margin-top:7px; }
+  select { padding:9px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; color:var(--text); font:inherit; font-size:14px; }
+  input[type=range] { accent-color:var(--brand); }
+  .check { display:flex; align-items:center; gap:8px; margin-top:26px; color:var(--text); }
+  .check input { width:17px; height:17px; accent-color:var(--brand); }
+  button { border:0; border-radius:9px; padding:11px 20px; font:inherit; font-weight:600; cursor:pointer; transition:.15s; }
+  .primary { background:var(--brand); color:#fff; width:100%; margin-top:22px; font-size:16px; padding:13px; }
+  .primary:hover:not(:disabled) { background:var(--brand-dark); }
+  .primary:disabled { background:#9ca3af; cursor:not-allowed; }
+  .secondary { background:#eff6ff; color:var(--brand); text-decoration:none; }
+  .secondary:hover { background:#dbeafe; }
+  .statusline { display:flex; justify-content:space-between; font-size:14px; margin-bottom:10px; }
+  .statusline .stage { color:var(--muted); }
+  .bar { height:9px; background:#e5e7eb; border-radius:99px; overflow:hidden; }
+  .bar > i { display:block; height:100%; width:0; background:var(--brand); transition:width .4s; border-radius:99px; }
+  .msg { margin-top:12px; font-size:13px; color:var(--muted); }
+  .err { color:var(--err); }
+  audio { width:100%; margin:14px 0 6px; }
+  .links { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  .done { color:var(--ok); font-weight:600; }
+  .hint { font-size:12px; color:var(--muted); margin-top:14px; }
+  [hidden] { display:none !important; }
+  @media (max-width:560px) { .grid { grid-template-columns:1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>MakotoPet 一键翻唱</h1>
+    <p>直接上传音频即可翻唱，无需启动桌宠本体。服务由同目录的 bridge.py 提供。</p>
+  </header>
+
+  <section class="card">
+    <div class="drop" id="drop">
+      <strong>点击选择音频，或拖拽到此处</strong>
+      <span>支持 wav / mp3 / flac / m4a 等常见格式</span>
+    </div>
+    <input type="file" id="file" accept="audio/*" hidden>
+    <div class="fileinfo" id="fileinfo">尚未选择文件</div>
+
+    <div class="grid">
+      <label>模型<select id="model"></select></label>
+      <label>变调（半音）<span class="v" id="pitchv">0</span>
+        <input type="range" id="pitch" min="-12" max="12" step="1" value="0"></label>
+      <label>检索强度<span class="v" id="indexv">0.75</span>
+        <input type="range" id="index" min="0" max="1" step="0.05" value="0.75"></label>
+      <label class="check"><input type="checkbox" id="separate" checked> 人声分离（翻唱建议开启）</label>
+    </div>
+
+    <button class="primary" id="start" disabled>开始翻唱</button>
+    <div class="hint">首次翻唱会自动进行人声分离、音高校准与原唱补洞，约需数分钟；同一首歌再次翻唱会走缓存。</div>
+  </section>
+
+  <section class="card" id="progress" hidden>
+    <div class="statusline"><span id="status">准备中</span><span class="stage" id="stage"></span></div>
+    <div class="bar"><i id="barfill"></i></div>
+    <div class="msg" id="pmsg">任务已提交，请保持此页面打开。</div>
+  </section>
+
+  <section class="card" id="result" hidden>
+    <div class="done">翻唱完成</div>
+    <audio id="player" controls></audio>
+    <div class="links">
+      <a class="secondary" id="download" href="#" download>下载成品 WAV</a>
+      <a class="secondary" id="vocalLink" href="#" hidden>下载人声分轨</a>
+      <a class="secondary" id="insLink" href="#" hidden>下载伴奏</a>
+    </div>
+  </section>
+</div>
+
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const drop = $('drop'), fileInput = $('file'), fileinfo = $('fileinfo');
+  const startBtn = $('start'), modelSel = $('model');
+  let chosen = null, taskId = null, timer = null;
+
+  const STAGE = { '':'排队中', separating:'人声分离', converting:'RVC 转换',
+    pitchfix:'音高自动校准', patching:'原唱补洞与混音', done:'完成' };
+
+  function fmtSize(n) { return n > 1048576 ? (n/1048576).toFixed(1)+' MB' : (n/1024).toFixed(0)+' KB'; }
+  function pick(f) {
+    if (!f) return;
+    chosen = f;
+    fileinfo.innerHTML = '已选择：<b></b> · ' + fmtSize(f.size);
+    fileinfo.querySelector('b').textContent = f.name;
+    startBtn.disabled = false;
+  }
+  drop.addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', e => pick(e.target.files[0]));
+  ['dragenter','dragover'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); }));
+  ['dragleave','drop'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove('over'); }));
+  drop.addEventListener('drop', e => pick(e.dataTransfer.files[0]));
+
+  $('pitch').addEventListener('input', e => $('pitchv').textContent = e.target.value);
+  $('index').addEventListener('input', e => $('indexv').textContent = Number(e.target.value).toFixed(2));
+
+  fetch('/models').then(r => r.json()).then(names => {
+    modelSel.innerHTML = '';
+    (names.length ? names : ['mako.pth']).forEach(n => {
+      const o = document.createElement('option');
+      o.value = o.textContent = n;
+      if (n === 'mako.pth') o.selected = true;
+      modelSel.appendChild(o);
+    });
+  }).catch(() => { modelSel.innerHTML = '<option>mako.pth</option>'; });
+
+  function setProgress(pct, stage) {
+    $('barfill').style.width = pct + '%';
+    $('stage').textContent = STAGE[stage] || stage || '';
+  }
+
+  startBtn.addEventListener('click', async () => {
+    if (!chosen) return;
+    startBtn.disabled = true;
+    $('result').hidden = true;
+    $('progress').hidden = false;
+    $('status').textContent = '提交中';
+    $('pmsg').className = 'msg';
+    $('pmsg').textContent = '任务已提交，请保持此页面打开。';
+    setProgress(0, '');
+    const fd = new FormData();
+    fd.append('audio', chosen);
+    fd.append('model', modelSel.value);
+    fd.append('pitch', $('pitch').value);
+    fd.append('index_rate', $('index').value);
+    fd.append('separate', $('separate').checked ? '1' : '0');
+    try {
+      const r = await fetch('/convert', { method:'POST', body:fd });
+      const j = await r.json();
+      if (!j.ok || !j.task_id) throw new Error(j.error || '提交失败');
+      taskId = j.task_id;
+      $('status').textContent = '处理中';
+      clearInterval(timer);
+      timer = setInterval(poll, 2000);
+      poll();
+    } catch (e) {
+      $('status').textContent = '提交失败';
+      $('pmsg').className = 'msg err';
+      $('pmsg').textContent = e.message;
+      startBtn.disabled = false;
+    }
+  });
+
+  async function poll() {
+    if (!taskId) return;
+    try {
+      const r = await fetch('/status/' + encodeURIComponent(taskId));
+      const j = await r.json();
+      if (!j.ok) throw new Error(j.error || '查询失败');
+      $('status').textContent = j.status === 'done' ? '完成' : j.status === 'error' ? '出错' : '处理中';
+      setProgress(Math.min(100, j.progress || 0), j.stage);
+      if (j.status === 'done') {
+        clearInterval(timer); timer = null; showResult(j);
+      } else if (j.status === 'error') {
+        clearInterval(timer); timer = null;
+        $('pmsg').className = 'msg err';
+        $('pmsg').textContent = j.error || '处理失败';
+        startBtn.disabled = false;
+      }
+    } catch (e) {
+      $('pmsg').className = 'msg err';
+      $('pmsg').textContent = '轮询失败：' + e.message;
+    }
+  }
+
+  function showResult(j) {
+    const url = '/result/' + encodeURIComponent(j.file);
+    $('player').src = url;
+    $('download').href = url;
+    $('download').setAttribute('download', j.file);
+    $('vocalLink').hidden = !j.vocal;
+    if (j.vocal) { $('vocalLink').href = '/result/' + encodeURIComponent(j.vocal); $('vocalLink').setAttribute('download', j.vocal); }
+    $('insLink').hidden = !j.instrumental;
+    if (j.instrumental) { $('insLink').href = '/result/' + encodeURIComponent(j.instrumental); $('insLink').setAttribute('download', j.instrumental); }
+    $('result').hidden = false;
+    $('pmsg').textContent = '任务完成，可在下方试听或下载。';
+    startBtn.disabled = false;
+  }
+})();
+</script>
+</body>
+</html>
