@@ -453,6 +453,19 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
     fixed_mask = np.zeros(nfr, dtype=bool)
     decisions = []
 
+    # 原唱 RMVPE 基频：用于「翻唱已经贴合原唱、GAME 却要大改」的门控。
+    # 这类音符修完反而偏离原唱（16s/63.8s/99s 实测），属于误修。
+    orig_f0 = None
+    if not getattr(args, 'no_orig_guard', False):
+        try:
+            import librosa
+            x16 = librosa.resample(orig_hi, orig_sr=SR, target_sr=16000)
+            orig_f0 = np.asarray(estimate_cover_f0(
+                x16, find_rvc_root(args.rvc_root), device=args.device, chunk_sec=0))
+        except Exception as e:
+            print('[warn] orig F0 guard unavailable: %s' % str(e)[:120], flush=True)
+            orig_f0 = None
+
     for o in notes:
         if o['t1'] - o['t0'] < args.min_note:
             continue
@@ -501,6 +514,21 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
         if abs(cf) > args.max_shift:
             decisions.append(_rej(o, 'shift-too-big', cv=cv, cf=cf))
             continue
+
+        # 原唱一致性门控：翻唱已经贴合原唱、GAME 却要求大改时不要修。
+        # 实测 16s / 63.8s / 99s 这类音符修完反而偏离原唱 57–111 cents。
+        if orig_f0 is not None and len(orig_f0) >= b:
+            ov = orig_f0[a:b]
+            ov = ov[ov > 0]
+            if len(ov) >= 3:
+                om = float(np.median(ov))
+                co = abs(float(cents(cv, om)))
+                if co < 50 and abs(cf) > 100:
+                    d = _rej(o, 'already-matches-orig', cv=cv, cf=cf)
+                    d['orig_hz'] = round(om, 1)
+                    d['orig_dev'] = round(co, 1)
+                    decisions.append(d)
+                    continue
 
         f, s = spec(o['t0'], o['t1'])
         g1 = pk(f, s, o['hz']); g2 = pk(f, s, o['hz'] * 2); g3 = pk(f, s, o['hz'] * 3)
@@ -670,6 +698,8 @@ def build_argparser():
     p.add_argument('--cover-peak', type=float, default=0.45, help='翻唱基频峰超过该值则不修')
     p.add_argument('--dezip-win', type=int, default=15)
     p.add_argument('--dezip-tol', type=float, default=150.0)
+    p.add_argument('--no-orig-guard', action='store_true',
+                   help='关闭原唱一致性门控（默认开启：翻唱已贴合原唱时不再按 GAME 大改）')
     p.add_argument('--f0-chunk', type=float, default=0.0,
                    help='RMVPE 分块秒数，0=整段推理（默认，与实测一致）')
     p.add_argument('--fmin', type=float, default=80.0)
