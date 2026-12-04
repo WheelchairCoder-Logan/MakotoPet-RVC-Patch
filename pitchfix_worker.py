@@ -231,16 +231,18 @@ def main():
         cached = False
 
     # 音符内短时亚谐波跌落：PSOLA 修不了 300+ cents，改用 F0 注入重转换。
+    # 窗口检测用纯物理判据（翻唱 vs 原唱逐帧比较 + 窄峰比门控），确定性、
+    # 不依赖 GAME 随机采样，保证同一首歌每次得到同样的窗口。
     cover_in = cover
     reinjected = []
-    if ARGS.source_vocal and os.path.isfile(ARGS.source_vocal) and notes:
+    if ARGS.source_vocal and os.path.isfile(ARGS.source_vocal):
         rpath = os.path.join(HERE, 'pitchfix', 'reinject.py')
         if os.path.isfile(rpath):
             try:
                 spec = importlib.util.spec_from_file_location('pitchfix_reinject', rpath)
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
-                wins = mod.find_windows(cover, notes, HERE, ARGS.pitch_tol)
+                wins = mod.find_windows_physical(cover, orig, HERE)
                 if wins:
                     print('[pitchfix] subharmonic windows: %s'
                           % ', '.join('%.2f-%.2f' % w for w in wins), flush=True)
