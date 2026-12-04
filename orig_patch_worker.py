@@ -18,7 +18,9 @@
 """
 import os, sys, json, argparse, types
 
-now_dir = os.getcwd()
+# 以脚本所在目录为根（不依赖调用方的 cwd），保证 assets/ 等相对路径可解析
+now_dir = os.path.dirname(os.path.abspath(__file__))
+os.chdir(now_dir)
 os.environ.setdefault("rmvpe_root", "assets/rmvpe")
 sys.path.insert(0, now_dir)
 sys.modules.setdefault("webui", types.ModuleType("webui"))

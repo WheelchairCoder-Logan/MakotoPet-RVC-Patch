@@ -12,7 +12,11 @@ import numpy as np
 logging.basicConfig(level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
 
-now_dir = os.getcwd()
+# 以脚本所在目录为 RVC 根，而不是启动时的 cwd：
+# 桌宠若用绝对路径从其它工作目录拉起本脚本，getcwd() 会指向别处，
+# 导致 assets/、runtime/、logs/ 全部找不到。chdir 保证相对路径一致。
+now_dir = os.path.dirname(os.path.abspath(__file__))
+os.chdir(now_dir)
 os.environ.setdefault("weight_root", "assets/weights")
 os.environ.setdefault("index_root", "logs")
 os.environ.setdefault("outside_index_root", "assets/indices")

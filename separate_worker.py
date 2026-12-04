@@ -5,7 +5,9 @@ import os, sys, json, traceback, types
 _my_argv = sys.argv
 sys.argv = ["separate_worker.py"]
 
-now_dir = os.getcwd()
+# 以脚本所在目录为根（不依赖调用方的 cwd），保证 assets/ 等相对路径可解析
+now_dir = os.path.dirname(os.path.abspath(__file__))
+os.chdir(now_dir)
 os.environ.setdefault("weight_root", "assets/weights")
 os.environ.setdefault("weight_pymss_root", "assets/pymss_weights")
 os.environ.setdefault("rmvpe_root", "assets/rmvpe")
