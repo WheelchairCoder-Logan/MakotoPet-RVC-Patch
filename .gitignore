@@ -6,6 +6,7 @@ __pycache__/
 # 运行时产物
 bridge_out/
 pitchfix_cache/
+video/build/
 *.log
 *.bak
 *.bak_*
