@@ -395,6 +395,43 @@ def parse_protect(text):
     return out
 
 
+def find_subharmonic_dips(v, hz, min_frames=3, max_frames=25, edge=3):
+    """在「音符整体在调」的前提下找短时亚谐波跌落段。
+
+    v 为音符内的 10ms F0 帧，hz 为该音符的目标频率。返回 [(i, j)] 相对索引。
+    条件：连续 300–900 cents 的向下跌落，前后各 edge 帧仍在调，
+    避免出现整个音符跑调或音符边界滑音被误判。
+    """
+    import numpy as np
+    n = len(v)
+    if n < 2 * edge + min_frames:
+        return []
+    ok = v > 0
+    dev = np.zeros(n)
+    dev[ok] = cents(v[ok], hz)
+    bad = ok & (dev < -300) & (dev > -900)
+
+    def in_tune(part):
+        good = part[part > 0]
+        return good.size > 0 and np.median(np.abs(cents(good, hz))) < 150
+
+    dips = []
+    i = 0
+    while i < n:
+        if not bad[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and bad[j]:
+            j += 1
+        length = j - i
+        if (edge <= i and j + edge <= n and min_frames <= length <= max_frames
+                and in_tune(v[i - edge:i]) and in_tune(v[j:j + edge])):
+            dips.append((i, j))
+        i = j
+    return dips
+
+
 def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
     """返回 (决策列表, 目标 F0 曲线, 统计)。不写文件，便于 dry-run。"""
     import numpy as np
@@ -426,8 +463,8 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
         if b - a < 3:
             decisions.append(_rej(o, 'too-short'))
             continue
-        v = f0[a:b]
-        v = v[v > 0]
+        raw = f0[a:b]
+        v = raw[raw > 0]
         if len(v) < 3:
             decisions.append(_rej(o, 'unvoiced'))
             continue
@@ -435,6 +472,30 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
         c = float(cents(cv, o['hz']))
         cf = c - 1200 * np.round(c / 1200)
         if abs(cf) < args.pitch_tol:
+            # 音符整体在调，但中间可能有短时亚谐波跌落（31s 型电音）。
+            # 仅修这些帧，前后仍在调，GAME 支撑度须足够。
+            dips = find_subharmonic_dips(raw, o['hz'])
+            if dips:
+                f, s = spec(o['t0'], o['t1'])
+                g1 = pk(f, s, o['hz']); g2 = pk(f, s, o['hz'] * 2)
+                g3 = pk(f, s, o['hz'] * 3)
+                supp_g = g1 + g2 * 0.8 + g3 * 0.5
+                if supp_g >= args.min_support:
+                    # PSOLA 对 >300 cents 的大跨度会失手，这里只记录，
+                    # 实际修复由 pitchfix/reinject.py 的 F0 注入重转换完成。
+                    decisions.append({
+                        'act': 'subharmonic',
+                        'action': 'reinject',
+                        't0': round(o['t0'] + dips[0][0] * 0.01, 3),
+                        't1': round(o['t0'] + dips[-1][1] * 0.01, 3),
+                        'from': round(float(np.median(raw[dips[0][0]:dips[0][1]][
+                            raw[dips[0][0]:dips[0][1]] > 0])), 1),
+                        'to': round(o['hz'], 1),
+                        'dips': [[round(o['t0'] + i * 0.01, 3),
+                                  round(o['t0'] + j * 0.01, 3)] for i, j in dips],
+                        'supp_g': round(supp_g, 2),
+                    })
+                    continue
             decisions.append(_rej(o, 'in-tune', cv=cv, cf=cf))
             continue
         if abs(cf) > args.max_shift:

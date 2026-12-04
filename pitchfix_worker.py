@@ -34,6 +34,9 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('--cover', required=True)
     p.add_argument('--orig-vocal', required=True)
+    p.add_argument('--source-vocal', default='',
+                   help='RVC 输入源人声；提供时可对音符内亚谐波做 F0 注入重转换')
+    p.add_argument('--model', default='mako.pth', help='重转换所用模型')
     p.add_argument('--out', required=True)
     p.add_argument('--report', default='')
     p.add_argument('--json', default='')
@@ -195,6 +198,11 @@ def main():
     if os.path.isfile(cache):
         print('[pitchfix] notes cache hit: %s' % os.path.basename(cache), flush=True)
         cached = True
+        try:
+            with open(cache, encoding='utf8') as f:
+                notes = json.load(f)
+        except Exception:
+            notes = None
     else:
         if not gm:
             print('[pitchfix] no GAME model found', flush=True)
@@ -222,6 +230,30 @@ def main():
             return 1
         cached = False
 
+    # 音符内短时亚谐波跌落：PSOLA 修不了 300+ cents，改用 F0 注入重转换。
+    cover_in = cover
+    reinjected = []
+    if ARGS.source_vocal and os.path.isfile(ARGS.source_vocal) and notes:
+        rpath = os.path.join(HERE, 'pitchfix', 'reinject.py')
+        if os.path.isfile(rpath):
+            try:
+                spec = importlib.util.spec_from_file_location('pitchfix_reinject', rpath)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                wins = mod.find_windows(cover, notes, HERE, ARGS.pitch_tol)
+                if wins:
+                    print('[pitchfix] subharmonic windows: %s'
+                          % ', '.join('%.2f-%.2f' % w for w in wins), flush=True)
+                    tmpcov = os.path.join(os.path.dirname(out),
+                                          '_reinjected_' + os.path.basename(cover))
+                    mod.reinject(cover, ARGS.source_vocal, orig, tmpcov, wins,
+                                 HERE, ARGS.model)
+                    if os.path.isfile(tmpcov):
+                        cover_in = tmpcov
+                        reinjected = [[round(s, 3), round(e, 3)] for s, e in wins]
+            except Exception as e:
+                print('[pitchfix] reinject skipped: %s' % str(e)[:200], flush=True)
+
     report = ARGS.report or os.path.join(os.path.dirname(out), '_pitchfix_report.json')
     extra = ['--device', ARGS.device,
              '--rvc-root', HERE,          # worker 与 RVC 根同级，不依赖 cwd
@@ -238,7 +270,7 @@ def main():
 
     print('[pitchfix] calibrating %.1fs (lang=%s)' % (dur, ARGS.lang), flush=True)
     try:
-        info = core.calibrate(cover=cover, out=out, orig_vocal=orig, report=report,
+        info = core.calibrate(cover=cover_in, out=out, orig_vocal=orig, report=report,
                               lang=ARGS.lang, extra=extra) or {}
     except Exception as e:
         import traceback
@@ -253,8 +285,9 @@ def main():
         print('[pitchfix] timing: %s'
               % ' '.join('%s=%.1fs' % (k, v) for k, v in tm.items()), flush=True)
 
-    # 没有任何修正时不留输出，让 bridge 继续用原始翻唱轨（避免无谓重采样）
-    if fixes == 0 and os.path.exists(out):
+    # 没有任何修正时不留输出，让 bridge 继续用原始翻唱轨（避免无谓重采样）。
+    # 但 F0 注入重转换本身就是修正，即使 pitchfix 无音符可修也要保留。
+    if fixes == 0 and not reinjected and os.path.exists(out):
         try:
             os.remove(out)
         except Exception:
@@ -266,7 +299,8 @@ def main():
     print('[pitchfix] done: %d notes fixed, %.2f%% frames shifted, %.1fs'
           % (fixes, pct, time.time() - t0), flush=True)
     write_status(True, fixes=fixes, pct=round(pct, 2),
-                 sec=round(time.time() - t0, 1), cached=cached)
+                 sec=round(time.time() - t0, 1), cached=cached,
+                 reinjected=reinjected)
     return 0
 
 
