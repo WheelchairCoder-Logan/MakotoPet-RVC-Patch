@@ -50,6 +50,9 @@ def parse_args():
                    help='GAME CPU 线程上限，0=自动（核数//3，上限8，负载高时减半）')
     p.add_argument('--min-dur', type=float, default=8.0, help='短于该秒数直接跳过')
     p.add_argument('--pitch-tol', type=float, default=60.0)
+    p.add_argument('--no-orig-guard', action='store_true',
+                   help='关闭「翻唱已贴合原唱就不改」门控：原唱与翻唱可能同时'
+                        '读成 4:3 亚谐波（226s 实测），该门控会把正确修法挡掉')
     p.add_argument('--max-shift', type=float, default=700.0)
     p.add_argument('--min-support', type=float, default=0.55)
     p.add_argument('--support-ratio', type=float, default=0.85)
@@ -246,13 +249,22 @@ def main():
                 wins = mod.find_windows_physical(cover, orig, HERE)
                 # 4:3 亚谐波误读：F0 域判据集体失效时的兜底，用原唱谐波列
                 # 定位（短段/弱能量天然排除，三首回归零误伤）。
+                # 分工：4:3 窗口只作为"谐波列证据"参与判断，不再进重注入列表。
+                # 实测 226s：GAME 音符已给出 464Hz，PSOLA 能把整颗音符补满且位级
+                # 保留最好；改用重注入反而在窗口起止留下 ±0.2s 的 350/458 跳变
+                # （v16 -477c / v18 +561c）。只有 GAME 给不出目标时才需要注入。
                 w43 = []
                 try:
                     w43 = mod.find_43_windows(cover, orig, HERE)
                 except Exception as _e43:
                     print('[pitchfix] 4:3 detect skipped: %s' % str(_e43)[:160],
                           flush=True)
-                allw = [tuple(w) for w in wins] + [tuple(w) for w in w43]
+                if w43:
+                    w43 = mod.corroborate_windows(w43, notes)
+                    print('[pitchfix] 4:3 handled by PSOLA: %s'
+                          % (', '.join('%.2f-%.2f' % (w[0], w[1]) for w in w43)
+                             or 'none'), flush=True)
+                allw = [tuple(w) for w in wins]
                 if allw:
                     print('[pitchfix] subharmonic windows: %s'
                           % ', '.join('%.2f-%.2f' % (w[0], w[1]) for w in allw),
@@ -265,10 +277,11 @@ def main():
                         cover_in = tmpcov
                         reinjected = [[round(w[0], 3), round(w[1], 3)]
                                       for w in allw]
-                        # 4:3 窗口内 GAME 的目标音高同样是被误读的亚谐波，
-                        # 必须保护；常规物理窗口不保护，保持原有 PSOLA 行为。
-                        reinj_protect = [[round(w[0], 3), round(w[1], 3)]
-                                         for w in w43]
+                        # 已被 GAME 音符印证的 4:3 窗口不再保护：
+                        # 保护原本是为了挡住"GAME 目标也是错的亚谐波"，
+                        # 既然目标已互印证，就该让 PSOLA 把整颗音符补满
+                        # （否则窗口起点晚 0.2s 会留下 -477c 的缺口）。
+                        reinj_protect = []
             except Exception as e:
                 print('[pitchfix] reinject skipped: %s' % str(e)[:200], flush=True)
 
@@ -283,6 +296,8 @@ def main():
              '--notes-cache', cache]
     if gm:
         extra += ['--game-model', gm]
+    if ARGS.no_orig_guard:
+        extra += ['--no-orig-guard']
     # 4:3 重注入区间必须保护：GAME 在同段的目标音高也是错的亚谐波，
     # 不保护会被 PSOLA 按 GAME 改回错误音高。
     prot = ARGS.protect or ''

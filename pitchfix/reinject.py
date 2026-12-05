@@ -330,6 +330,68 @@ def find_43_windows(cover_path, orig_path, rvc_root, min_len=0.95,
         sys.argv = argv
 
 
+def corroborate_windows(windows, notes, tol=60.0, min_ov=0.2, verbose=True):
+    """用独立音高源印证 4:3 窗口的改写目标，剔除谐波列假阳性。
+
+    谐波列只能证明"这段频谱里存在 4:3 结构"，不能单独证明"当前 F0 读错了"。
+    实测反例（CryForMe 214.20-215.20）：谐波列判 536Hz，但 GAME 音符只有 491Hz，
+    v9/原唱/翻唱三路一致 354Hz —— 此时改写会制造坏段。
+
+    因此要求窗口目标被至少一颗与窗口重叠的音符（GAME 目标，±tol cents）印证；
+    没有音符命中就判"证据不足"，不改写。226.35-228.60 处 GAME 464 vs 谐波列 458
+    （差 20c）通过，214 处 491 vs 536（差 152c）被拒。
+
+    印证通过后把窗口**扩展到覆盖它的整颗音符**：重注入若从音符中间开始，
+    PSOLA 会把重注入后的音频判为"已在调"而不再补前半颗，留下
+    -480c 的缺口（226.34-226.50 实测）。整颗音符一致才不留缝。
+
+    windows: [(t0, t1, target_hz, base_hz)]；notes: [{'t0','t1','hz'}]
+    """
+    if not windows:
+        return []
+    notes = notes or []
+    kept, dropped = [], []
+    for w in windows:
+        t0, t1 = float(w[0]), float(w[1])
+        tgt = w[2] if len(w) >= 3 else None
+        if tgt is None:
+            kept.append(tuple(w))
+            continue
+        best = None
+        for o in notes:
+            ov = min(t1, float(o['t1'])) - max(t0, float(o['t0']))
+            if ov <= min_ov:
+                continue
+            c = 1200.0 * np.log2(float(o['hz']) / float(tgt))
+            if abs(c) <= tol:
+                best = (o, c)
+                break
+            if best is None or abs(c) < abs(best[1]):
+                best = (o, c)
+        if best is None:
+            dropped.append((w, None))
+        elif abs(best[1]) <= tol:
+            o = best[0]
+            s, e = min(t0, float(o['t0'])), max(t1, float(o['t1']))
+            if verbose and (s < t0 - 1e-3 or e > t1 + 1e-3):
+                print('[reinject] 4:3 extend %.2f-%.2f -> %.2f-%.2f (对齐整颗音符 '
+                      '%.0f Hz, %+.0f cents)'
+                      % (t0, t1, s, e, o['hz'], best[1]), flush=True)
+            kept.append((round(s, 3), round(e, 3)) + tuple(w[2:]))
+        else:
+            dropped.append((w, best))
+    if verbose:
+        for w, best in dropped:
+            if best is None:
+                print('[reinject] 4:3 rejected %.2f-%.2f: 无重叠音符可印证 %.0f Hz'
+                      % (w[0], w[1], w[2]), flush=True)
+            else:
+                print('[reinject] 4:3 rejected %.2f-%.2f: 目标 %.0f Hz 与 GAME %.0f Hz '
+                      '差 %+.0f cents（>%d），判为谐波列假阳性'
+                      % (w[0], w[1], w[2], best[0]['hz'], best[1], int(tol)), flush=True)
+    return kept
+
+
 def _merge_segments(windows, min_len=1.5, merge_gap=1.0):
     """把近邻窗口合并成足够长的段。
 
