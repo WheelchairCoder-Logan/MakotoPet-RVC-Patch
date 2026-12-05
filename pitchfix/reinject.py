@@ -166,6 +166,170 @@ def find_windows(cover_path, notes, rvc_root, pitch_tol=60.0):
     return [(s, e) for s, e in merged]
 
 
+def _refine_target(x, s, e, base, span=0.03, step=0.5):
+    """在 base*4/3 附近找谐波支撑最强的基频，避开整段均值偏差。"""
+    a, b = int(s * SR), int(e * SR)
+    seg = np.asarray(x[a:b], dtype=np.float64)
+    if len(seg) < 2048:
+        return base * 4.0 / 3.0
+    S = np.abs(np.fft.rfft(seg * np.hanning(len(seg)), 32768))
+    F = np.fft.rfftfreq(32768, 1.0 / SR)
+
+    def pk(hz):
+        m = (F >= hz * 0.96) & (F <= hz * 1.04)
+        return float(S[m].max()) if m.any() else 0.0
+
+    tgt = base * 4.0 / 3.0
+    lo, hi = tgt * (1 - span), tgt * (1 + span)
+    best, bh = -1.0, tgt
+    hz = lo
+    while hz <= hi:
+        sc = pk(hz) + 0.8 * pk(hz * 2) + 0.5 * pk(hz * 3)
+        if sc > best:
+            best, bh = sc, hz
+        hz += step
+    return bh
+
+
+def find_43_windows(cover_path, orig_path, rvc_root, min_len=0.95,
+                    ratio_thr=1.8, win=0.6, hop=0.2, rms_thr=0.01,
+                    s43_thr=1.0, span=0.03):
+    """4:3 亚谐波误读的窗口检测（谐波列证据，不依赖 F0 置信度）。
+
+    基频提取器可能集体出错：原曲混音、原唱分离轨、GAME 转录、RVC 翻唱
+    会把真实基频读成其 4/3 倍关系的亚谐波（实测：真实 466Hz 全链路读成
+    350Hz，因为伴奏低频 159/177Hz 与 3/4 位置重叠）。此时所有基于 F0
+    比较的判据（in-tune / 一致性门控 / 物理窗口）都会失效。
+
+    唯一可靠的是谐波列位置，但翻唱侧频谱已被错误 F0 重塑（4/3 处没有
+    能量），只有原唱侧保留真实谐波结构。因此在原唱音频上取多窗，以
+    「翻唱当前 F0」为候选基频，比较 S(4F0/3 及谐波) 与 S(F0 及谐波)：
+
+      区间内所有窗的比值中位 >= ratio_thr，且区间 >= min_len，才判定。
+
+    结构性保护：<1s 的短段凑不出足够窗，弱能量段被 rms_thr 排除，
+    正常长音（基频列本身完整）比值远低于阈值。三首回归实测：
+    BadApple 0 段、鸟之诗 0 段、问题曲仅命中 1 段（2.00s，比值 2.15）。
+
+    返回 [(t0, t1, target_hz, base_hz)]。
+    """
+    import torch
+    rvc_root = os.path.abspath(rvc_root)
+    cwd = os.getcwd()
+    argv = sys.argv[:]
+    sys.argv = [argv[0]]
+    os.chdir(rvc_root)
+    sys.path.insert(0, rvc_root)
+    os.environ.setdefault('weight_root', 'assets/weights')
+    os.environ.setdefault('index_root', 'logs')
+    os.environ.setdefault('rmvpe_root', 'assets/rmvpe')
+    sys.modules.setdefault('webui', types.ModuleType('webui'))
+    try:
+        from infer.rmvpe import RMVPE
+        rmvpe = RMVPE(os.path.join(rvc_root, 'assets', 'rmvpe', 'rmvpe.pt'),
+                      is_half=False, device='cuda')
+        cov16 = _rd(cover_path, SR16)
+        f0 = np.asarray(rmvpe.infer_from_audio(cov16, thred=0.03), dtype=np.float64)
+        del rmvpe
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        orig = _rd(orig_path)
+        dur = len(orig) / SR
+        rows = []
+        t = 0.0
+        while t + win <= dur:
+            a, b = int(t * SR), int((t + win) * SR)
+            seg = np.asarray(orig[a:b], dtype=np.float64)
+            rms = float(np.sqrt(np.mean(seg ** 2)))
+            i0, i1 = int(round(t * 100)), int(round((t + win) * 100))
+            v = f0[i0:min(i1, len(f0))]
+            v = v[v > 0]
+            # 翻唱必须在这段确实有声（有效帧 >=50%）。静音/换气段的
+            # 频谱只反映周围伴奏，base 取到边缘的残留值会造成假窗口。
+            if len(v) < 30 or rms < rms_thr or len(seg) < 2048:
+                rows.append((t, 0.0, 0.0, 0.0))
+                t += hop
+                continue
+            base = float(np.median(v))
+            S = np.abs(np.fft.rfft(seg * np.hanning(len(seg)), 16384))
+            F = np.fft.rfftfreq(16384, 1.0 / SR)
+
+            def pk(hz):
+                m = (F >= hz * 0.96) & (F <= hz * 1.04)
+                return float(S[m].max()) if m.any() else 0.0
+
+            s1 = pk(base) + 0.8 * pk(base * 2) + 0.5 * pk(base * 3)
+            s43 = pk(base * 4 / 3) + 0.8 * pk(base * 8 / 3) + 0.5 * pk(base * 4)
+            rows.append((t, s43 / (s1 + 1e-9), s43, base))
+            t += hop
+
+        groups = []
+        cur = None
+        for r in rows:
+            hit = r[1] >= ratio_thr and r[2] > s43_thr
+            if not hit:
+                # 静音/未voiced 窗是天然边界：遇到就断开，避免把跨度
+                # 很长的静音段两侧错误合并成一个巨大窗口。
+                if r[3] <= 0 and cur is not None:
+                    groups.append(cur)
+                    cur = None
+                continue
+            if cur is None:
+                cur = [r[0], r[0] + win]
+            elif r[0] - cur[1] > 0.45:
+                groups.append(cur)
+                cur = [r[0], r[0] + win]
+            else:
+                cur[1] = r[0] + win
+        if cur:
+            groups.append(cur)
+
+        out = []
+        for s, e in groups:
+            if e - s < min_len:
+                continue
+            sub = [r for r in rows if s - 0.01 <= r[0] <= e and r[1] > 0]
+            if not sub:
+                continue
+            if float(np.median([r[1] for r in sub])) < ratio_thr:
+                continue
+            bb = [r[3] for r in sub if r[3] > 0]
+            if not bb:
+                continue
+            base = float(np.median(bb))
+            # 边界对齐：向两侧「音高与 base 相近（<=50 cents）」的连续帧
+            # 延伸，让窗口贴合真实音高切换点。多窗扫描的起点常比实际
+            # 切换点晚 0.2-0.3s，不同音高跳变的帧因超差 50c 被自动排除，
+            # 所以不会把相邻的正确低音/高音吞进来。
+            i = int(round(s * 100))
+            while i > 0 and (s - (i - 1) * 0.01) <= 0.6:
+                v = f0[i - 1] if i - 1 < len(f0) else 0.0
+                if v > 0 and abs(_cents(v, base)) <= 50:
+                    i -= 1
+                else:
+                    break
+            s2 = max(0.0, i * 0.01)
+            j = int(round(e * 100))
+            while j + 1 < len(f0) and ((j + 1) * 0.01 - e) <= 0.6:
+                v = f0[j + 1]
+                if v > 0 and abs(_cents(v, base)) <= 50:
+                    j += 1
+                else:
+                    break
+            e2 = min(dur, j * 0.01)
+            if e2 - s2 >= min_len:
+                s, e = s2, e2
+            tgt = _refine_target(orig, s, e, base, span=span)
+            out.append((round(s, 3), round(e, 3), round(tgt, 1), round(base, 1)))
+            print('[reinject] 4:3 misread %.2f-%.2f: %.0f Hz -> %.0f Hz (%+.0f cents)'
+                  % (s, e, base, tgt, _cents(tgt, base)), flush=True)
+        return out
+    finally:
+        os.chdir(cwd)
+        sys.argv = argv
+
+
 def _merge_segments(windows, min_len=1.5, merge_gap=1.0):
     """把近邻窗口合并成足够长的段。
 
@@ -174,19 +338,29 @@ def _merge_segments(windows, min_len=1.5, merge_gap=1.0):
     """
     if not windows:
         return []
-    wins = sorted(windows)
+    items = []
+    for w in windows:
+        w = tuple(float(v) for v in w)
+        tgt = w[2] if len(w) >= 3 else None
+        bas = w[3] if len(w) >= 4 else None
+        items.append((w[0], w[1], tgt, bas))
+    items.sort(key=lambda z: (z[0], z[1]))
     segs = []
-    for s, e in wins:
+    for s, e, tgt, bas in items:
         if segs and s - segs[-1][1] < merge_gap:
-            segs[-1][1] = max(segs[-1][1], e)
+            p = segs[-1]
+            p[1] = max(p[1], e)
+            # 段内若出现带谐波目标的窗口，优先采用该目标
+            if p[2] is None and tgt is not None:
+                p[2], p[3] = tgt, bas
         else:
-            segs.append([s, e])
+            segs.append([s, e, tgt, bas])
     out = []
-    for s, e in segs:
+    for s, e, tgt, bas in segs:
         if e - s < min_len:
             mid = (s + e) / 2
             s, e = mid - min_len / 2, mid + min_len / 2
-        out.append((s, e))
+        out.append((s, e, tgt, bas))
     return out
 
 
@@ -246,7 +420,7 @@ def reinject(cover_path, source_path, orig_path, out_path, windows,
         ok_segs = []
 
         try:
-            for wi, (s0, s1) in enumerate(segs):
+            for wi, (s0, s1, tgt_hz, base_hz) in enumerate(segs):
                 seg_a = max(0.0, s0 - pad)
                 seg_b = min(dur, s1 + pad)
                 inj = (s0, s1)
@@ -255,14 +429,25 @@ def reinject(cover_path, source_path, orig_path, out_path, windows,
                 sf.write(segpath, src[int(seg_a * SR):int(seg_b * SR)], SR)
 
                 def patched_get_f0(x, p_len, f0_up_key, f0_method,
-                                   _inj=inj, _seg_a=seg_a):
+                                   _inj=inj, _seg_a=seg_a,
+                                   _tgt=tgt_hz, _bas=base_hz):
                     _, f0bak = orig_get_f0(x, p_len, f0_up_key, f0_method)
                     f = f0bak.copy()
                     for i in range(p_len):
                         t_abs = _seg_a + (i - pad_frames) * HOP / SR16
                         if _inj[0] <= t_abs <= _inj[1]:
                             k = int(round(t_abs * SR16 / HOP))
-                            if 0 <= k < len(tgt_f0) and tgt_f0[k] > 0:
+                            if _tgt is not None and _tgt > 0:
+                                # 谐波列证据给出的目标音高优先（原唱共识 F0
+                                # 在同段可能是错的亚谐波）。保留该帧原有
+                                # 局部起伏，避免注入后变成毫无颤音的平直音。
+                                if f[i] > 0 and _bas and _bas > 0:
+                                    f[i] = (_tgt * np.clip(f[i] / _bas, 0.94, 1.06)
+                                            * (2 ** (f0_up_key / 12)))
+                                else:
+                                    f[i] = _tgt * (2 ** (f0_up_key / 12))
+                                count[0] += 1
+                            elif 0 <= k < len(tgt_f0) and tgt_f0[k] > 0:
                                 f[i] = tgt_f0[k] * (2 ** (f0_up_key / 12))
                                 count[0] += 1
                     fm = 1127 * np.log1p(f / 700)

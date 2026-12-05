@@ -235,6 +235,7 @@ def main():
     # 不依赖 GAME 随机采样，保证同一首歌每次得到同样的窗口。
     cover_in = cover
     reinjected = []
+    reinj_protect = []       # 仅 4:3 窗口需要保护（GAME 目标本身错误）
     if ARGS.source_vocal and os.path.isfile(ARGS.source_vocal):
         rpath = os.path.join(HERE, 'pitchfix', 'reinject.py')
         if os.path.isfile(rpath):
@@ -243,16 +244,31 @@ def main():
                 mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(mod)
                 wins = mod.find_windows_physical(cover, orig, HERE)
-                if wins:
+                # 4:3 亚谐波误读：F0 域判据集体失效时的兜底，用原唱谐波列
+                # 定位（短段/弱能量天然排除，三首回归零误伤）。
+                w43 = []
+                try:
+                    w43 = mod.find_43_windows(cover, orig, HERE)
+                except Exception as _e43:
+                    print('[pitchfix] 4:3 detect skipped: %s' % str(_e43)[:160],
+                          flush=True)
+                allw = [tuple(w) for w in wins] + [tuple(w) for w in w43]
+                if allw:
                     print('[pitchfix] subharmonic windows: %s'
-                          % ', '.join('%.2f-%.2f' % w for w in wins), flush=True)
+                          % ', '.join('%.2f-%.2f' % (w[0], w[1]) for w in allw),
+                          flush=True)
                     tmpcov = os.path.join(os.path.dirname(out),
                                           '_reinjected_' + os.path.basename(cover))
-                    mod.reinject(cover, ARGS.source_vocal, orig, tmpcov, wins,
+                    mod.reinject(cover, ARGS.source_vocal, orig, tmpcov, allw,
                                  HERE, ARGS.model)
                     if os.path.isfile(tmpcov):
                         cover_in = tmpcov
-                        reinjected = [[round(s, 3), round(e, 3)] for s, e in wins]
+                        reinjected = [[round(w[0], 3), round(w[1], 3)]
+                                      for w in allw]
+                        # 4:3 窗口内 GAME 的目标音高同样是被误读的亚谐波，
+                        # 必须保护；常规物理窗口不保护，保持原有 PSOLA 行为。
+                        reinj_protect = [[round(w[0], 3), round(w[1], 3)]
+                                         for w in w43]
             except Exception as e:
                 print('[pitchfix] reinject skipped: %s' % str(e)[:200], flush=True)
 
@@ -267,8 +283,14 @@ def main():
              '--notes-cache', cache]
     if gm:
         extra += ['--game-model', gm]
-    if ARGS.protect:
-        extra += ['--protect', ARGS.protect]
+    # 4:3 重注入区间必须保护：GAME 在同段的目标音高也是错的亚谐波，
+    # 不保护会被 PSOLA 按 GAME 改回错误音高。
+    prot = ARGS.protect or ''
+    if reinj_protect:
+        auto = ','.join('%.2f-%.2f' % (a, b) for a, b in reinj_protect)
+        prot = (prot + ',' + auto) if prot else auto
+    if prot:
+        extra += ['--protect', prot]
 
     print('[pitchfix] calibrating %.1fs (lang=%s)' % (dur, ARGS.lang), flush=True)
     try:

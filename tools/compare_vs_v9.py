@@ -107,16 +107,39 @@ def main():
     print("坏段               %d 段 / %.2fs" % (len(cur["runs"]), cur["bad_sec"]))
 
     if base is not None:
-        print("\n--- 与改动前对照 ---")
+        def covered(r, runs):
+            a, b = r[0], r[1]
+            tot = 0.0
+            for o in runs:
+                ov = min(b, o[1]) - max(a, o[0])
+                if ov > 0:
+                    tot += ov
+            return tot
+
+        print("\n--- 与改动前对照（按区间覆盖长度判定，避免「部分修好」被误判为「新引入」）---")
         print("改动前坏段         %d 段 / %.2fs" % (len(base["runs"]), base["bad_sec"]))
-        bs = {(round(s, 2), round(e, 2)) for s, e, _ in base["runs"]}
-        cs = {(round(s, 2), round(e, 2)) for s, e, _ in cur["runs"]}
-        fixed = [r for r in base["runs"] if (round(r[0], 2), round(r[1], 2)) not in cs]
-        newbad = [r for r in cur["runs"] if (round(r[0], 2), round(r[1], 2)) not in bs]
-        print("被修好的坏段       %d 段 / %.2fs" % (len(fixed), sum(e - s for s, e, _ in fixed)))
-        for s, e, d in fixed:
-            print("   %8.2f-%8.2f  %+6.0fc" % (s, e, d))
-        print("新引入的坏段       %d 段 / %.2fs  <-- 关键风险" % (len(newbad), sum(e - s for s, e, _ in newbad)))
+        improved, partial, newbad = [], [], []
+        for r in base["runs"]:
+            d = r[1] - r[0]
+            rem = covered(r, cur["runs"])
+            if rem <= 0.01:
+                improved.append((r, rem))
+            elif rem < 0.5 * d:
+                partial.append((r, rem))
+        for r in cur["runs"]:
+            d = r[1] - r[0]
+            if covered(r, base["runs"]) < 0.5 * d:
+                newbad.append(r)
+        print("完全修好           %d 段 / %.2fs" % (
+            len(improved), sum(r[1] - r[0] for r, _ in improved)))
+        for r, _ in improved:
+            print("   %8.2f-%8.2f  %+6.0fc" % (r[0], r[1], r[2]))
+        print("部分改善           %d 段 (剩余 %.2fs)" % (
+            len(partial), sum(rem for _, rem in partial)))
+        for r, rem in partial:
+            print("   %8.2f-%8.2f  原 %.2fs -> 剩余 %.2fs" % (r[0], r[1], r[1] - r[0], rem))
+        print("新引入的坏段       %d 段 / %.2fs  <-- 关键风险" % (
+            len(newbad), sum(e - s for s, e, _ in newbad)))
         for s, e, d in newbad:
             print("   %8.2f-%8.2f  %+6.0fc" % (s, e, d))
         verdict = "PASS" if not newbad and cur["bad_sec"] <= base["bad_sec"] else "REVIEW"
