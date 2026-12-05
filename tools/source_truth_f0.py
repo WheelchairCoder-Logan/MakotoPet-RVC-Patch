@@ -135,6 +135,38 @@ def build_truth_curve(x16, sr16, rmvpe, notes, refuse_c=250.0, trust_c=90.0,
                 log.append({"t0": round(s0, 2), "t1": round(s1, 2),
                             "game": round(g, 1), "rmvpe": round(rv, 1),
                             "truth": round(tv, 1), "action": "keep_game_hallucination"})
+            else:
+                # 抖动修复：GAME 说这颗音符是稳定的一个音，但 RMVPE 逐帧在
+                # 两个音高间来回跳（实测鸟之诗 31.4-31.65：364/381/493 交替），
+                # RVC 用抖动 F0 转换 -> 电音。若跳变剧烈且谐波真值稳定，
+                # 用真值重建整颗音符（保留 ±4% 起伏），等价于"相似旋律注入"
+                # 用结构稳定的音符目标覆盖抖动读数。
+                # 抖动检测用 0.25s 滑动子窗：局部抖动会被整颗音符的首尾
+                # 稳定帧稀释（实测鸟之诗 31.24-31.75 整颗 jitter=0.12，
+                # 但 31.40-31.65 局部 jitter=0.21），必须逐小窗看。
+                nw = max(1, int(np.ceil((s1 - s0) / 0.25)))
+                wedges = np.linspace(s0, s1, nw + 1)
+                dg = abs(cents(g, tv))
+                for wi in range(nw):
+                    wa, wb = int(wedges[wi] * 100), int(wedges[wi + 1] * 100)
+                    raw = rmvpe[wa:wb]
+                    if len(raw) < 8:
+                        continue
+                    jumps = np.array([abs(cents(raw[i], raw[i - 1]))
+                                      for i in range(1, len(raw))
+                                      if raw[i] > 0 and raw[i - 1] > 0])
+                    jitter = float(np.mean(jumps > 150)) if len(jumps) else 0.0
+                    if jitter > 0.15 and dg <= 120:
+                        wv = float(np.median(raw[raw > 0])) if (raw > 0).any() else rv
+                        rel = np.clip(raw / wv, 0.96, 1.04)
+                        rel = np.where(np.isfinite(rel), rel, 1.0)
+                        target[wa:wb] = tv * rel
+                        fix_ranges.append((wa, wb))
+                        log.append({"t0": round(wedges[wi], 2),
+                                    "t1": round(wedges[wi + 1], 2),
+                                    "game": round(g, 1), "rmvpe": round(wv, 1),
+                                    "truth": round(tv, 1), "action": "fix_jitter",
+                                    "jitter": round(jitter, 2)})
     # ---- 后处理：消除修复段边界的 4:3 残帧（电音根源）----
     # GAME 音符边界常切在音高 plateau 中间，边界外几帧 RMVPE 仍读 3/4
     # （实测 214.4-214.6 读 356 而真值 471，356 = 471*0.75）。

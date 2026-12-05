@@ -67,6 +67,8 @@ def main():
     ap.add_argument("--orig-vocal", required=True)
     ap.add_argument("--passes", type=int, default=3)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--resume", action="store_true",
+                    help="复用已生成的 pass*.json，只补跑缺失遍数（中断后继续）")
     ap.add_argument("--probe", action="append", default=[],
                     help="关注区间 a-b，可重复")
     ap.add_argument("--lang", default="ja")
@@ -80,15 +82,30 @@ def main():
 
     g = core.GameExtractor(gm)
     x = core.rd(a.orig_vocal, g.sr)
-    passes = []
-    for i in range(max(1, a.passes)):
+    # resume: 复用已完成的 pass*.json，只补跑缺失的遍数（卡死/中断后不必重来）
+    passes = [None] * max(1, a.passes)
+    if a.resume:
+        for i in range(len(passes)):
+            p = os.path.join(a.out_dir, "pass%d.json" % (i + 1))
+            if os.path.isfile(p):
+                try:
+                    passes[i] = json.load(open(p, encoding="utf8"))
+                    print("[resume] pass %d: %d notes" % (i + 1, len(passes[i])), flush=True)
+                except Exception:
+                    passes[i] = None
+    need_extract = any(p is None for p in passes)
+    if need_extract:
+        g = core.GameExtractor(gm)
+    for i in range(len(passes)):
+        if passes[i] is not None:
+            continue
         notes = g.extract(x, lang=a.lang)
-        passes.append([{"t0": round(float(o["t0"]), 3),
-                        "t1": round(float(o["t1"]), 3),
-                        "hz": float(o["hz"])} for o in notes])
-        print("[pass %d/%d] %d notes" % (i + 1, a.passes, len(notes)), flush=True)
-        json.dump(passes[-1], open(os.path.join(a.out_dir, "pass%d.json" % (i + 1)),
-                                  "w", encoding="utf8"), ensure_ascii=False)
+        passes[i] = [{"t0": round(float(o["t0"]), 3),
+                      "t1": round(float(o["t1"]), 3),
+                      "hz": float(o["hz"])} for o in notes]
+        print("[pass %d/%d] %d notes" % (i + 1, a.passes, len(passes[i])), flush=True)
+        json.dump(passes[i], open(os.path.join(a.out_dir, "pass%d.json" % (i + 1)),
+                                 "w", encoding="utf8"), ensure_ascii=False)
 
     clusters = cluster(passes)
     need = int(math.ceil(len(passes) / 2.0))
