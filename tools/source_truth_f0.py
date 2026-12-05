@@ -113,6 +113,15 @@ def build_truth_curve(x16, sr16, rmvpe, notes, refuse_c=250.0, trust_c=90.0,
             tv = harmonic_truth(x16, sr16, s0 - pad, s1 + pad)
             if tv <= 0:
                 continue
+            # GAME 目标约束：三遍投票的 GAME 音符比单窗谐波列可靠。快速音阶上
+            # 0.6s 谐波窗会跨多个音、跳到高次谐波（实测 BadApple 106.6 读 655
+            # 而 GAME=468，108.7 读 561 而 GAME=350），这类尖峰注入 RVC 就是
+            # 破音/杂音。限制谐波真值不得偏离 GAME 目标超过 150c。
+            tv_raw = tv
+            if tv > 0 and g > 0:
+                cg = cents(tv, g)
+                if abs(cg) > 150:
+                    tv = float(g)
             truth_map[a:b] = tv   # 记录真值，供边界扩展判断
             dg, dr = abs(cents(g, tv)), abs(cents(rv, tv))
             # 4:3 误读：分离轨真值远离 RMVPE（GAME 只作方向佐证，不要求贴太近，
@@ -194,6 +203,30 @@ def build_truth_curve(x16, sr16, rmvpe, notes, refuse_c=250.0, trust_c=90.0,
         # 最后对整条曲线做轻度中值滤波（3帧），抹掉残余孤立毛刺
         from scipy.ndimage import median_filter
         target = median_filter(target, size=3)
+
+    # ---- GAME 音符内异常帧清理 ----
+    # 快速音阶歌曲（BadApple）RMVPE 会在音符内跳到高次谐波/邻音（实测 107.30
+    # 读 275 而 GAME=459、108.70 读 561 而 GAME=350），这类尖峰注入 RVC 就是
+    # 破音/杂音。若一颗 GAME 音符内 target 中位数接近 GAME（<150c），则用该
+    # 中位数清理偏离 >150c 的孤立帧。不依赖谐波窗，纯用 GAME 结构约束。
+    for o in notes:
+        t0, t1 = float(o["t0"]), float(o["t1"])
+        a, b = int(t0 * 100), min(len(target), int(t1 * 100) + 1)
+        if b - a < 5:
+            continue
+        g = float(o["hz"])
+        seg = target[a:b]
+        valid = seg[seg > 0]
+        if len(valid) < 3:
+            continue
+        med = float(np.median(valid))
+        if abs(cents(med, g)) > 150:
+            continue   # 该音符整体就不贴 GAME（可能是 GAME 幻觉），不动
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dev = np.where(seg > 0, np.abs(1200 * np.log2(np.maximum(seg, 1e-6) / med)), 0)
+        bad = (seg > 0) & (dev > 100)
+        seg[bad] = med
+        target[a:b] = seg
 
     if verbose:
         fixes = [x for x in log if x["action"] == "fix_43"]
