@@ -75,30 +75,10 @@ def find_segments(fc, rc, ro, ratio=RATIO, min_len=MIN_LEN):
 
 
 def mix_base(cover, ins, orig_bs, raw, sr):
-    """lstsq([bs人声, 伴奏] -> 原曲) 求混音系数，再作用于翻唱人声。
-
-    拟合必须用「有人声」的帧：若前奏/间奏人声静音（bs人声≈0），
-    在这些帧上拟合会把人声系数压到 0，导致整首成品变成纯伴奏。
-    用 bs人声能量掩码排除静音帧；再对异常小的系数加保护回退。
-    """
-    n = min(len(cover), len(ins), len(orig_bs), len(raw))
+    """lstsq([bs人声, 伴奏] -> 原曲) 求混音系数，再作用于翻唱人声。"""
+    n = min(len(cover), len(ins), len(orig_bs), len(raw), int(30 * sr))
     A = np.column_stack([orig_bs[:n], ins[:n]])
-    raw_n = raw[:n]
-    # 人声能量掩码：只保留 bs人声有信号的帧
-    rms = np.sqrt(np.mean(A ** 2, axis=1))
-    nz = rms[rms > 0]
-    if nz.size > 100:
-        thr = max(0.005, float(np.percentile(nz, 70)) * 0.3)
-        mask = rms > thr
-    else:
-        mask = np.ones(n, dtype=bool)
-    if int(mask.sum()) > 1000:
-        coef = np.linalg.lstsq(A[mask], raw_n[mask], rcond=None)[0]
-    else:
-        coef = np.linalg.lstsq(A, raw_n, rcond=None)[0]
-    # 保护：人声系数异常小说明拟合不可靠，回退到经验值
-    if not np.isfinite(coef[0]) or coef[0] < 0.3:
-        coef = np.array([0.9744, 0.995], dtype=np.float64)
+    coef = np.linalg.lstsq(A, raw[:n], rcond=None)[0]
     cn = min(len(cover), len(ins))
     return coef[0] * cover[:cn] + coef[1] * ins[:cn], coef
 
