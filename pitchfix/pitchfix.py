@@ -529,37 +529,6 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
         cv = float(np.median(v))
         c = float(cents(cv, o['hz']))
         cf = c - 1200 * np.round(c / 1200)
-
-        # ---- 长音符 4:3 亚谐波误读 ----
-        # 翻唱与 GAME 同时落在亚谐波上时 cf ~= 0，下面的 in-tune 会跳过，
-        # 但实际音高低了约 500 cents。仅对长音符用谐波列证据纠正。
-        if orig_hi is not None and (o['t1'] - o['t0']) >= 0.8:
-            _r43, _s43, _nw = subharmonic_43_score(
-                orig_hi, SR, o['t0'], o['t1'], cv)
-            if _nw >= 2 and _r43 >= 1.2 and _s43 >= 0.5:
-                _tgt = refine_subharmonic(orig_hi, o['t0'], o['t1'], cv)
-                _csh = float(cents(_tgt, cv))
-                if abs(_csh) <= args.max_shift:
-                    seg = f0[a:b]
-                    local = np.where(seg > 0,
-                                     np.clip(seg / cv, 0.9438, 1.0595), 1.0)
-                    with np.errstate(divide='ignore', invalid='ignore'):
-                        ratio[a:b] = np.where(
-                            seg > 0, _tgt * local / np.maximum(seg, 1e-9),
-                            _tgt / cv)
-                    fixed_mask[a:b] = True
-                    decisions.append({
-                        'act': 'fix', 't0': round(o['t0'], 3),
-                        't1': round(o['t1'], 3), 'from': round(cv, 1),
-                        'to': round(_tgt, 1), 'cents': round(_csh, 0),
-                        'why': 'subharmonic-4-3', 'r43': round(_r43, 2),
-                        'supp43': round(_s43, 2), 'windows': _nw,
-                        'conf': round(_r43, 2)})
-                    print('[fix] %.2f-%.2f 4:3 亚谐波误读 %.0f->%.0f Hz '
-                          '(%+.0fc, r43=%.2f, %d窗)'
-                          % (o['t0'], o['t1'], cv, _tgt, _csh, _r43, _nw),
-                          flush=True)
-                    continue
         if abs(cf) < args.pitch_tol:
             # 音符整体在调，但中间可能有短时亚谐波跌落（31s 型电音）。
             # 仅修这些帧，前后仍在调，GAME 支撑度须足够。
@@ -676,57 +645,6 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
     tgt_f0 = f0s * sm
     tgt_f0[f0s <= 0] = 0
     return decisions, tgt_f0, {'dezip_segments': nseg, 'protects': protects}
-
-
-def subharmonic_43_score(x, sr, t0, t1, base, win=0.6, hop=0.2):
-    """长音符的 4:3 亚谐波误读检测。
-
-    基频提取器（原曲混音 / 原唱分离轨 / GAME / RVC 翻唱）可能集体把真实
-    基频读成其 4/3 倍关系的亚谐波。CryForMe 226.1-228.2s 实测：真实
-    466-470Hz，四路 F0 全部读成 350Hz（=466x3/4），频谱谐波列却完整落在
-    468/937/1405/1876。此时翻唱与 GAME 一致，in-tune 会直接跳过。
-
-    判据：在该音符上取多个 0.6s 窗，比较「基频 4/3 处谐波列」与「基频处
-    谐波列」的支撑强度。比值稳定大于 1.2 说明当前基频是亚谐波。长音符
-    (>=0.8s) 才有 >=2 个窗，短音符与弱基频音符天然被排除，不会误伤。
-    """
-    import numpy as np
-    ratios = []
-    s43s = []
-    t = t0
-    while t + win <= t1 + 1e-6:
-        f, s = spectrum(x, t, t + win)
-        if f is not None:
-            s1 = (peak_at(f, s, base) + 0.8 * peak_at(f, s, base * 2)
-                  + 0.5 * peak_at(f, s, base * 3))
-            s43 = (peak_at(f, s, base * 4.0 / 3.0)
-                   + 0.8 * peak_at(f, s, base * 8.0 / 3.0)
-                   + 0.5 * peak_at(f, s, base * 4))
-            ratios.append(s43 / (s1 + 1e-9))
-            s43s.append(s43)
-        t += hop
-    if len(ratios) < 2:
-        return 0.0, 0.0, len(ratios)
-    return float(np.median(ratios)), float(np.median(s43s)), len(ratios)
-
-
-def refine_subharmonic(x, t0, t1, base, span=0.03, step=0.5):
-    """在 base*4/3 附近搜索谐波支撑最强的基频，避开整段均值偏差。"""
-    import numpy as np
-    f, s = spectrum(x, t0, t1)
-    target = base * 4.0 / 3.0
-    if f is None:
-        return target
-    lo, hi = target * (1 - span), target * (1 + span)
-    best_hz, best = target, -1.0
-    hz = lo
-    while hz <= hi:
-        sc = (peak_at(f, s, hz) + 0.8 * peak_at(f, s, hz * 2)
-              + 0.5 * peak_at(f, s, hz * 3))
-        if sc > best:
-            best, best_hz = sc, hz
-        hz += step
-    return best_hz
 
 
 def _rej(o, why, cv=None, cf=None, supp_g=None, supp_c=None):
