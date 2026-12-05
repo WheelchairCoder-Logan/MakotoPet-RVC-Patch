@@ -107,9 +107,11 @@ def scan_notes_physical(c16, o16, notes, sr=SR16, thr=250.0):
         t0, t1 = float(note["t0"]), float(note["t1"])
         if t1 - t0 < 0.08:
             continue
-        # 向两端各扩 0.05s：错点常落在音符边界(85.78=85.56-85.78结束点),
-        # 严格用音符边界会漏掉边界后的错音.
-        t0 = max(0, t0 - 0.05); t1 = t1 + 0.05
+        # 不扩边界: 音符外的帧属于前一个音的尾音, 注入后与原唱差异大是正常
+        # 换音(鸟之诗31.17在原音符31.24之前, 注入377/原唱440是音阶过渡),
+        # 扩边界会把这种过渡误判成错点而替换.
+        t0 = max(0, t0 + 0.02); t1 = max(t0 + 0.08, t1 - 0.02)
+        # 整音符窗判定召回(能抓边界错点), 再多窗复核剔除误替.
         a, b = int(t0 * sr), int(t1 * sr)
         cv = physical_truth(c16, a, b, sr)
         ov = physical_truth(o16, a, b, sr)
@@ -117,8 +119,24 @@ def scan_notes_physical(c16, o16, notes, sr=SR16, thr=250.0):
             continue
         d = 1200 * np.log2(cv / ov)
         oob = (cv < 280 or cv > 750) and 280 <= ov <= 750
-        if abs(d) > thr or oob:
-            segs.append((t0, t1))
+        if not (abs(d) > thr or oob):
+            continue
+        # 复核: 密滑 50ms 窗多数投票. 整音符长窗召回会把"注入已修好"的段
+        # 也召回(31s 注入后494贴原唱494, 但长窗因跨音判错), 用密集短窗
+        # 统计真正唱对的帧占比, 贴原唱窗明显多于错窗 -> 误替, 丢弃.
+        W = int(0.05 * sr)
+        ok = 0; bad = 0
+        for cc in range(a, max(a, b - W), W):
+            scv = physical_truth(c16, cc, cc + W, sr)
+            sov = physical_truth(o16, cc, cc + W, sr)
+            if scv > 0 and sov > 0:
+                if abs(1200 * np.log2(scv / sov)) < 150:
+                    ok += 1
+                else:
+                    bad += 1
+        if ok >= 3 and ok > bad * 1.5:
+            continue   # 多数窗唱对 -> 不替换
+        segs.append((t0, t1))
     return segs
 
 
@@ -338,6 +356,32 @@ def main():
                     if cs[0] <= sg[0] + 0.05 and cs[1] >= sg[1] - 0.05:
                         segsAll.append(sg); break
         segsAll.sort()
+        # 最后闸门: 段中心 50ms 窗翻唱贴原唱(<150c) -> 这段本来就唱对,
+        # 删掉避免误替(用户反馈"原本没问题的地方被错误替换").
+        # 真错段中心差>250c, 不受影响; C(没唱出来)段无F0, 豁免.
+        segC_set = set(segsC)
+        gate_kept = []
+        for sg in segsAll:
+            if sg in segC_set:
+                gate_kept.append(sg); continue
+            c0, c1 = sg
+            mid = (c0 + c1) / 2.0
+            if c1 - c0 < 0.08:
+                gate_kept.append(sg); continue
+            # 多数窗投票(不用段中心单点): 边界错点的中心可能读到邻音真值
+            # (109.47 中心对但段内多数窗错), 单点会误删真错段.
+            ok = bad = 0
+            WW = int(0.05 * SR16)
+            for cc in range(int(c0 * SR16), max(int(c0 * SR16), int(c1 * SR16) - WW), WW):
+                cv = physical_truth(cov16, cc, cc + WW, SR16)
+                ov = physical_truth(orig16, cc, cc + WW, SR16)
+                if cv > 0 and ov > 0:
+                    if abs(1200 * np.log2(cv / ov)) < 150: ok += 1
+                    else: bad += 1
+            if ok >= 3 and ok > bad:
+                continue   # 多数窗唱对 -> 不替换
+            gate_kept.append(sg)
+        segsAll = gate_kept
         # 合并重叠/相邻段：多段重叠会让交叉淡化叠加多次, 替换不彻底(corr只有0.5)
         merged_segs = []
         for s0, s1 in segsAll:

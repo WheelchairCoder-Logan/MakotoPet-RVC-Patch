@@ -55,7 +55,7 @@ def cents_vec(a, b):
         return 1200.0 * np.log2(np.maximum(a, 1e-6) / np.maximum(b, 1e-6))
 
 
-def detect_jitter_windows(rmvpe, notes, min_len=15, jitter_th=0.15, sub_win=0.25):
+def detect_jitter_windows(rmvpe, notes, min_len=15, jitter_th=0.12, sub_win=0.15):
     """第二类问题：GAME 音符内 RMVPE 逐帧抖动（鸟之诗 31s）。
 
     pyworld 分歧检测抓不到这类——抖动是来回跳，不是稳定的 pyworld>RMVPE。
@@ -84,8 +84,12 @@ def detect_jitter_windows(rmvpe, notes, min_len=15, jitter_th=0.15, sub_win=0.25
             d = np.abs(cents_vec(valid[1:], valid[:-1]))
             jitter = float(np.mean(d > 150))
             if jitter >= jitter_th:
-                wins.append((s * HOP / SR16, e * HOP / SR16, float(o["hz"])))
-    return wins
+                # 一旦子窗抖动, 注入整颗 GAME 音符: 子窗边界常切在错帧中间
+                # (鸟之诗31s错帧31.40/31.60在命中子窗31.41-31.58之外),
+                # 用完整音符边界覆盖才能救到全部错帧.
+                wins.append((t0, t1, float(o["hz"])))
+    # 去重(同一颗音符可能多次命中)
+    return sorted(set(wins))
 
 
 def detect_windows(rmvpe, pw, div_th=DIV_TH, min_len=MIN_LEN, merge_gap=MERGE_GAP):
