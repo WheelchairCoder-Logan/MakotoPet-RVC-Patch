@@ -118,9 +118,13 @@ RVC 人声轨产出后，先用音符级判据找出**确定唱错**的音，只
 - **局部重合成**：只对需要变调的区间做 TD-PSOLA（保留 formant 与颤音），
   前后各留 200ms 仅作基音标记定位，只回写内区，两侧 12ms 交叉淡化。
   未命中的区间与原始翻唱**逐样本一致**。
-- **GAME 多遍合并**：D3PM 采样有随机性（同一段两次会得到 183 / 186 个音符），
-  默认跑 1 遍（约 2.5–3 分钟）；`--passes 2` 会按时间轴合并后写入缓存，更稳但耗时翻倍。
-  同一首原曲之后完全走缓存、结果可复现。
+- **GAME 多遍合并**：D3PM 采样有随机性（同一段两次会得到 183 / 186 个音符，个别音
+  还会读成 4:3 亚谐波——实测同一段两遍 349Hz、一遍 464Hz）。默认跑 3 遍按时间轴合并
+  后写入缓存（5:03 的歌首次约 12–15 分钟）；同一首原曲之后完全走缓存、结果可复现。
+  单遍可用 `RVC_PITCHFIX_PASSES=1` 加速，但同一首歌两次跑出的结果可能不同。
+- **GAME 幻觉判据**：GAME 目标若同时比翻唱和原唱分离都低 100 音分以上，判为 GAME 读错、
+  不做修改（实测 199.03：GAME 301Hz，翻唱 466Hz，原唱 345Hz，参考成品 466Hz）。
+  4:3 误读是反过来的（目标高于两侧），所以这条只在"更低"一侧生效。
 - **与 QC 补丁的分工**：两者都改音高，但作用域不重叠——`qc_patch/` 只动 `songs.json` 里
   声明的窗口（听感确认过），pitchfix 只动有强证据的音符（全曲自动）。同时启用时执行顺序为
   **QC → pitchfix**，让音符级判据做最终裁决；不需要 QC 时把 `qc_patch/` 移出即可，bridge 会跳过。
@@ -144,13 +148,13 @@ runtime\python.exe pitchfix_worker.py --cover=翻唱.wav --orig-vocal=原唱人�
 | `RVC_PITCHFIX` | `1` | 0 关闭该环节 |
 | `RVC_PITCHFIX_LANG` | `ja` | GAME 语言：`ja` `zh` `en` `yue` |
 | `RVC_PITCHFIX_GAME_MODEL` | 自动查找 | GAME ONNX 目录（含 `encoder.onnx`） |
-| `RVC_PITCHFIX_PROTECT` | 空 | 永不修改的区间，如 `199.03-199.66` |
-| `RVC_PITCHFIX_PASSES` | `1` | GAME 提取遍数；`2` 更稳但耗时翻倍 |
+| `RVC_PITCHFIX_PROTECT` | 空 | 永不修改的区间，如 `199.03-199.66`（已由优音判据覆盖，一般不用） |
+| `RVC_PITCHFIX_PASSES` | `3` | GAME 提取遍数；单遍更快但音符集带随机性 |
 | `RVC_PITCHFIX_THREADS` | `0` | GAME CPU 线程；0=自动（核数//3，上限 8，负载高时减半） |
 | `RVC_PITCHFIX_TIMEOUT` | `2400` | worker 超时（秒） |
 | `RVC_PITCHFIX_CACHE` | `pitchfix_cache/` | 音符缓存目录 |
 
-首次处理一首新歌需要提取音符（5:03 的歌约 2.5-3 分钟；worker 跑在 Below Normal 优先级，不会卡前台），之后走缓存约 18 秒。
+首次处理一首新歌需要提取 3 遍音符（5:03 的歌约 12-15 分钟；worker 跑在 Below Normal 优先级，不会卡前台），之后走缓存约 18 秒。
 模型放 `assets/pitchfix_game/medium/GAME-1.0.3-medium-onnx/`，完整说明见
 [`pitchfix/README.md`](pitchfix/README.md)，判据与阈值详解见
 [`docs/06-音高自动校准.md`](docs/06-音高自动校准.md)。

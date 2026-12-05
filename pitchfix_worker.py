@@ -9,12 +9,12 @@
   翻唱人声 --RMVPE--> F0 --> 频谱谐波仲裁 --> 局部 PSOLA（其余样本逐位保留）
 
 GAME 的 D3PM 采样带随机性：同一段音频两次可能得到 183 / 186 个音符，
-边界也会漂移十几毫秒，偶尔漏掉某个音。这里默认跑 2 遍并按时间轴合并，
+边界也会漂移十几毫秒，偶尔漏掉某个音。这里默认跑 3 遍并按时间轴合并，
 把音符固定进缓存——同一首原曲之后走缓存，结果完全可复现。
 
 用法：
   runtime/python.exe -I pitchfix_worker.py --cover=翻唱.wav --orig-vocal=原唱人声.wav \
-      --out=校准.wav --report=report.json [--cache-dir=...] [--passes=2] \
+      --out=校准.wav --report=report.json [--cache-dir=...] [--passes=3] \
       [--lang=ja] [--game-model=...] [--protect="a-b,c-d"] [--json=status.json]
 
 退出码 0 且 out 存在 = 已校准；退出码 0 且 out 不存在 = 无需修改。
@@ -45,14 +45,19 @@ def parse_args():
     p.add_argument('--game-model', default='')
     p.add_argument('--protect', default='')
     p.add_argument('--device', default='cuda')
-    p.add_argument('--passes', type=int, default=1, help='GAME 提取遍数（2 更稳但耗时翻倍）')
+    p.add_argument('--passes', type=int, default=3,
+                   help='GAME 提取遍数，默认 3：单遍音符集带随机性'
+                        '（226s 两遍读 349Hz、一遍读 464Hz），多遍按时间轴合并才稳定')
     p.add_argument('--threads', type=int, default=0,
                    help='GAME CPU 线程上限，0=自动（核数//3，上限8，负载高时减半）')
     p.add_argument('--min-dur', type=float, default=8.0, help='短于该秒数直接跳过')
     p.add_argument('--pitch-tol', type=float, default=60.0)
+    p.add_argument('--orig-guard', action='store_true',
+                   help='开启「翻唱已贴合原唱就不改」门控。默认关闭：翻唱与原唱可能'
+                        '同时读成 4:3 亚谐波（226s 实测两边都 350Hz），开门控会把'
+                        '正确修法挡掉；GAME 幻觉另有 game-below-both 判据兜底')
     p.add_argument('--no-orig-guard', action='store_true',
-                   help='关闭「翻唱已贴合原唱就不改」门控：原唱与翻唱可能同时'
-                        '读成 4:3 亚谐波（226s 实测），该门控会把正确修法挡掉')
+                   help='（兼容旧参）关闭原唱一致性门控；现已是默认行为')
     p.add_argument('--max-shift', type=float, default=700.0)
     p.add_argument('--min-support', type=float, default=0.55)
     p.add_argument('--support-ratio', type=float, default=0.85)
@@ -238,6 +243,7 @@ def main():
     # 不依赖 GAME 随机采样，保证同一首歌每次得到同样的窗口。
     cover_in = cover
     reinjected = []
+    evid = []                # 独立证据窗口（物理亚谐波 + 已印证的 4:3）
     reinj_protect = []       # 仅 4:3 窗口需要保护（GAME 目标本身错误）
     if ARGS.source_vocal and os.path.isfile(ARGS.source_vocal):
         rpath = os.path.join(HERE, 'pitchfix', 'reinject.py')
@@ -265,6 +271,8 @@ def main():
                           % (', '.join('%.2f-%.2f' % (w[0], w[1]) for w in w43)
                              or 'none'), flush=True)
                 allw = [tuple(w) for w in wins]
+                evid = [(round(float(w[0]), 3), round(float(w[1]), 3)) for w in allw]
+                evid += [(round(float(w[0]), 3), round(float(w[1]), 3)) for w in w43]
                 if allw:
                     print('[pitchfix] subharmonic windows: %s'
                           % ', '.join('%.2f-%.2f' % (w[0], w[1]) for w in allw),
@@ -296,8 +304,12 @@ def main():
              '--notes-cache', cache]
     if gm:
         extra += ['--game-model', gm]
-    if ARGS.no_orig_guard:
+    if not ARGS.orig_guard:
         extra += ['--no-orig-guard']
+    # 独立证据窗口：物理亚谐波窗口 + 已被 GAME 印证的 4:3 窗口。
+    # 大改（>400c）必须有它们覆盖，才能豁免原唱一致性门控（226s 实测）。
+    if evid:
+        extra += ['--evidence', ','.join('%.2f-%.2f' % (a, b) for a, b in evid)]
     # 4:3 重注入区间必须保护：GAME 在同段的目标音高也是错的亚谐波，
     # 不保护会被 PSOLA 按 GAME 改回错误音高。
     prot = ARGS.protect or ''

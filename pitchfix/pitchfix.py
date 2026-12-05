@@ -444,19 +444,28 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
               % (len(f0), len(cover_hi) / SR), flush=True)
 
     protects = parse_protect(args.protect)
+    evidence = parse_protect(args.evidence)
 
     def protected(t0, t1):
         return any(not (t1 < a or t0 > b) for a, b in protects)
+
+    def has_evidence(t0, t1):
+        """该音符是否被独立证据窗口覆盖（4:3 谐波列 / 物理亚谐波）。
+
+        GAME 单方面要求大改时必须要有这类证据：实测 199.03-199.37 GAME 读 301Hz，
+        而翻唱/原唱分离/v9 一致 466Hz，GAME 的 301 是纯误读，改了就是 -758c。
+        """
+        return any(not (t1 < a or t0 > b) for a, b in evidence)
 
     nfr = len(f0)
     ratio = np.ones(nfr)
     fixed_mask = np.zeros(nfr, dtype=bool)
     decisions = []
 
-    # 原唱 RMVPE 基频：用于「翻唱已经贴合原唱、GAME 却要大改」的门控。
-    # 这类音符修完反而偏离原唱（16s/63.8s/99s 实测），属于误修。
+    # 原唱 RMVPE 基频：既用于「翻唱已经贴合原唱、GAME 却要大改」的门控，
+    # 也用于「GAME 同时低于翻唱与原唱 100c 以上」的幻觉判定，所以恒常计算。
     orig_f0 = None
-    if not getattr(args, 'no_orig_guard', False):
+    if True:
         try:
             import librosa
             x16 = librosa.resample(orig_hi, orig_sr=SR, target_sr=16000)
@@ -515,8 +524,16 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
             decisions.append(_rej(o, 'shift-too-big', cv=cv, cf=cf))
             continue
 
+        # 大改必须有独立证据：GAME 单方面把音符搬动 >400c 时，若没有 4:3 谐波列
+        # 或物理亚谐波窗口覆盖，多半是 GAME 自己读错（199.03 实测 -519c 误读）。
+        if abs(cf) > args.max_shift_noevid and not has_evidence(o['t0'], o['t1']):
+            decisions.append(_rej(o, 'no-evidence', cv=cv, cf=cf))
+            continue
+
         # 原唱一致性门控：翻唱已经贴合原唱、GAME 却要求大改时不要修。
         # 实测 16s / 63.8s / 99s 这类音符修完反而偏离原唱 57–111 cents。
+        # 例外：该音符有独立证据（4:3 谐波列/物理窗口）时不适用——此时
+        # 翻唱与原唱可能同时是同一个 4:3 误读（226s 实测两边都读 350Hz）。
         if orig_f0 is not None and len(orig_f0) >= b:
             ov = orig_f0[a:b]
             ov = ov[ov > 0]
@@ -526,7 +543,19 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
                 # GAME 目标相对「原唱」的偏差，而不是相对翻唱的 cf。
                 # 16s 处 cf 只有 -64，但 GAME 比原唱高 66cents，旧判据漏掉了。
                 cg = abs(float(cents(o['hz'], om)))
-                if co < 50 and cg > 50:
+                # GAME 幻觉判定：目标同时比翻唱和原唱都低 100c 以上。
+                # 4:3 误读是反过来的（GAME 高于两者，224s 实测 475 vs 350/352），
+                # 所以"更低"这一侧没有物理上的正当理由，直接判 GAME 读错。
+                # 实测 199.03：GAME 301，翻唱 466，原唱 345，v9 466 => -758c 误改。
+                if (float(cents(o['hz'], cv)) < -100
+                        and float(cents(o['hz'], om)) < -100):
+                    d = _rej(o, 'game-below-both', cv=cv, cf=cf)
+                    d['orig_hz'] = round(om, 1)
+                    decisions.append(d)
+                    continue
+                if (not getattr(args, 'no_orig_guard', False)
+                        and not has_evidence(o['t0'], o['t1'])
+                        and co < 50 and cg > 50):
                     d = _rej(o, 'already-matches-orig', cv=cv, cf=cf)
                     d['orig_hz'] = round(om, 1)
                     d['orig_dev'] = round(co, 1)
@@ -693,6 +722,11 @@ def build_argparser():
     p.add_argument('--protect', default='', help='保护区间，如 "199.03-199.66,132.8-133.4"')
     p.add_argument('--pitch-tol', type=float, default=60.0, help='判定为走音的音分阈值')
     p.add_argument('--max-shift', type=float, default=700.0, help='单音符最大修正音分')
+    p.add_argument('--evidence', default='',
+                   help='独立证据窗口 a-b,c-d：4:3 谐波列或物理亚谐波窗口')
+    p.add_argument('--max-shift-noevid', type=float, default=10000.0,
+                   help='没有独立证据覆盖时的最大修正音分，默认 10000=不启用；'
+                        '设成 400 可禁止 GAME 单方面的大改（实测过严，会挡掉合法修正）')
     p.add_argument('--min-note', type=float, default=0.12, help='参与判定的最短音符(秒)')
     p.add_argument('--min-support', type=float, default=0.55, help='GAME 侧谐波最低支撑')
     p.add_argument('--support-ratio', type=float, default=0.85,
