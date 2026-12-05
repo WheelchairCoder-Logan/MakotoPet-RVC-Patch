@@ -330,7 +330,7 @@ def find_43_windows(cover_path, orig_path, rvc_root, min_len=0.95,
         sys.argv = argv
 
 
-def corroborate_windows(windows, notes, tol=60.0, min_ov=0.2, verbose=True):
+def corroborate_windows(windows, notes, tol=60.0, min_ov=0.2, verbose=True, extend=False, mix_path=""):
     """用独立音高源印证 4:3 窗口的改写目标，剔除谐波列假阳性。
 
     谐波列只能证明"这段频谱里存在 4:3 结构"，不能单独证明"当前 F0 读错了"。
@@ -370,16 +370,51 @@ def corroborate_windows(windows, notes, tol=60.0, min_ov=0.2, verbose=True):
                 best = (o, c)
         if best is None:
             dropped.append((w, None))
-        elif abs(best[1]) <= tol:
-            o = best[0]
-            s, e = min(t0, float(o['t0'])), max(t1, float(o['t1']))
-            if verbose and (s < t0 - 1e-3 or e > t1 + 1e-3):
-                print('[reinject] 4:3 extend %.2f-%.2f -> %.2f-%.2f (对齐整颗音符 '
-                      '%.0f Hz, %+.0f cents)'
-                      % (t0, t1, s, e, o['hz'], best[1]), flush=True)
-            kept.append((round(s, 3), round(e, 3)) + tuple(w[2:]))
-        else:
+            continue
+        o = best[0]
+        gh = float(o['hz'])
+        base = float(w[3]) if len(w) >= 4 else 0.0
+        cg = 1200.0 * np.log2(gh / base) if base > 0 else 0.0
+        ct = 1200.0 * np.log2(float(tgt) / base) if base > 0 else 0.0
+        # 4:3 方向 + 量级一致即可：GAME 与谐波列都指向"向上 250~550c"，
+        # 允许两者相差 >100c（实测 214：GAME 492 / 谐波列 536，真值 471）。
+        same_direction = (250 <= cg <= 550 and 250 <= ct <= 550)
+        corroborated = abs(best[1]) <= tol or same_direction
+        if not corroborated:
             dropped.append((w, best))
+            continue
+        hz = gh
+        if mix_path and os.path.isfile(mix_path):
+            # 最终目标用原曲混音的谐波列重定（F0 域盲区里唯一可信的证据）
+            try:
+                import soundfile as sf
+                with sf.SoundFile(mix_path) as f:
+                    f.seek(int(t0 * f.samplerate))
+                    x = f.read(max(2048, int((t1 - t0) * f.samplerate)),
+                               dtype="float32", always_2d=True)
+                x = x.mean(1).astype(np.float64)
+                S = np.abs(np.fft.rfft(x * np.hanning(len(x)), 32768))
+                F = np.fft.rfftfreq(32768, 1.0 / sf.info(mix_path).samplerate)
+
+                def pk(h):
+                    m = (F >= h * 0.985) & (F <= h * 1.015)
+                    return float(S[m].max()) if m.any() else 0.0
+
+                cands = np.arange(gh * 0.92, gh * 1.08, 1.0)
+                best_score, hz = -1.0, gh
+                for h in cands:
+                    sc = pk(h) + 0.8 * pk(h * 2) + 0.5 * pk(h * 3)
+                    if sc > best_score:
+                        best_score, hz = sc, float(h)
+                if verbose and abs(1200 * np.log2(hz / gh)) > 40:
+                    print('[reinject] 4:3 retune %.2f-%.2f: GAME %.0f -> 原曲谐波 %.0f Hz'
+                          % (t0, t1, gh, hz), flush=True)
+            except Exception as e:
+                if verbose:
+                    print('[reinject] 4:3 retune skipped: %s' % str(e)[:100], flush=True)
+                hz = gh
+        s, e = (min(t0, float(o['t0'])), max(t1, float(o['t1']))) if extend else (t0, t1)
+        kept.append((round(s, 3), round(e, 3), round(hz, 1)) + tuple(w[3:]))
     if verbose:
         for w, best in dropped:
             if best is None:

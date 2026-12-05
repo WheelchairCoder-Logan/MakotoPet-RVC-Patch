@@ -34,6 +34,8 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('--cover', required=True)
     p.add_argument('--orig-vocal', required=True)
+    p.add_argument('--mix', default='',
+                   help='原曲（含伴奏）：4:3 窗口的最终目标由它的谐波列重定')
     p.add_argument('--source-vocal', default='',
                    help='RVC 输入源人声；提供时可对音符内亚谐波做 F0 注入重转换')
     p.add_argument('--model', default='mako.pth', help='重转换所用模型')
@@ -266,11 +268,11 @@ def main():
                     print('[pitchfix] 4:3 detect skipped: %s' % str(_e43)[:160],
                           flush=True)
                 if w43:
-                    w43 = mod.corroborate_windows(w43, notes)
+                    w43 = mod.corroborate_windows(w43, notes, mix_path=ARGS.mix)
                     print('[pitchfix] 4:3 handled by PSOLA: %s'
                           % (', '.join('%.2f-%.2f' % (w[0], w[1]) for w in w43)
                              or 'none'), flush=True)
-                allw = [tuple(w) for w in wins]
+                allw = [tuple(w) for w in wins] + [tuple(w) for w in w43]
                 evid = [(round(float(w[0]), 3), round(float(w[1]), 3)) for w in allw]
                 evid += [(round(float(w[0]), 3), round(float(w[1]), 3)) for w in w43]
                 if allw:
@@ -285,11 +287,14 @@ def main():
                         cover_in = tmpcov
                         reinjected = [[round(w[0], 3), round(w[1], 3)]
                                       for w in allw]
-                        # 已被 GAME 音符印证的 4:3 窗口不再保护：
-                        # 保护原本是为了挡住"GAME 目标也是错的亚谐波"，
-                        # 既然目标已互印证，就该让 PSOLA 把整颗音符补满
-                        # （否则窗口起点晚 0.2s 会留下 -477c 的缺口）。
-                        reinj_protect = []
+                        # 已注入的 4:3 窗口必须保护：注入已经把整段 F0 写对，
+                        # 再让 PSOLA 搬一次就是二次变调（实测 226-228 出电音）。
+                        # 边界再外扩 0.25s：紧邻的音符常被 GAME 切成半个，
+                        # 目标音高也带着同一个误读（225.63-226.11 实测被抬 +586c），
+                        # 这段保持原样才与参考一致。
+                        reinj_protect = [[round(max(0.0, float(w[0]) - 0.25), 3),
+                                          round(float(w[1]) + 0.25, 3)]
+                                         for w in w43]
             except Exception as e:
                 print('[pitchfix] reinject skipped: %s' % str(e)[:200], flush=True)
 

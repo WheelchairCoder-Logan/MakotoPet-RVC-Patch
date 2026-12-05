@@ -17,7 +17,7 @@ import sys
 import numpy as np
 import soundfile as sf
 
-DEFAULT_REF = r"D:/20506/Documents/MakotoPet/产物区/一键校准_全曲人声_v9.wav"
+DEFAULT_REF = r"D:/20506/Documents/MakotoPet/产物区/一键校准_全曲人声_v9_1.wav"
 DEFAULT_RVC = r"D:/20506/Documents/MakotoPet/release/RVC"
 
 
