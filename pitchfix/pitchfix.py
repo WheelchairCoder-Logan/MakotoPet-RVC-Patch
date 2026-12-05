@@ -466,51 +466,6 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
             print('[warn] orig F0 guard unavailable: %s' % str(e)[:120], flush=True)
             orig_f0 = None
 
-    # ---- 原唱参照质量预扫描（歌级）----
-    # 门控的前提是「原唱 F0 可信」。若整首歌里出现大量「翻唱≈原唱、
-    # GAME 要求大改、而原唱在其 F0 处几乎没有谐波支撑」的音符，说明该歌
-    # 的原唱分离轨整体把高音读成了亚谐波（CryForMe 实测 8 段：真实
-    # 463Hz 读成 350Hz），此时门控前提失效，整首歌的这类音符都应放行。
-    # 单段偶发（BadApple 1 段 / 鸟之诗 4 段）不触发，保持原行为不变。
-    _GUARD_TRUST_F0 = True
-    try:
-        if orig_f0 is not None and len(f0) > 0:
-            _pk_g = peak_at
-            _n_tot = 0; _n_bad = 0
-            for _o in notes:
-                _a = int(round(_o['t0'] * 100))
-                _b = min(int(round(_o['t1'] * 100)), len(f0))
-                if _b - _a < 3:
-                    continue
-                _cv = f0[_a:_b]; _cv = _cv[_cv > 0]
-                if len(_cv) < 3:
-                    continue
-                _ob = min(_b, len(orig_f0))
-                _ov = orig_f0[_a:_ob]; _ov = _ov[_ov > 0]
-                if len(_ov) < 3:
-                    continue
-                _cvm = float(np.median(_cv)); _om = float(np.median(_ov))
-                if abs(float(cents(_cvm, _om))) >= 50:
-                    continue
-                if abs(float(cents(_o['hz'], _om))) <= 50:
-                    continue
-                _n_tot += 1
-                _fg, _sg = spectrum(orig_hi, _o['t0'], _o['t1'])
-                _sup = 0.0
-                if _fg is not None:
-                    _sup = _pk_g(_fg, _sg, _om) + _pk_g(_fg, _sg, _om * 2) * 0.8
-                if _sup < 0.40:
-                    _n_bad += 1
-            if _n_bad >= 5:
-                _GUARD_TRUST_F0 = False
-                print('[gate] 原唱参照整体不可信：%d/%d 段 orig F0 无谐波支撑，'
-                      '关闭一致性门控' % (_n_bad, _n_tot), flush=True)
-            else:
-                print('[gate] 原唱参照可信（%d/%d 段可疑），保持一致性门控'
-                      % (_n_bad, _n_tot), flush=True)
-    except Exception as _e:
-        print('[gate] 预扫描跳过: %s' % str(_e)[:100], flush=True)
-
     for o in notes:
         if o['t1'] - o['t0'] < args.min_note:
             continue
@@ -571,12 +526,7 @@ def analyse_and_calibrate(orig_hi, cover_hi, f0, notes, args):
                 # GAME 目标相对「原唱」的偏差，而不是相对翻唱的 cf。
                 # 16s 处 cf 只有 -64，但 GAME 比原唱高 66cents，旧判据漏掉了。
                 cg = abs(float(cents(o['hz'], om)))
-                # 仅当 GAME 目标与原唱呈「精确 4:3 亚谐波关系」时才认为原唱
-                # 自身读错（CryForMe 224.95s：orig 352Hz ↔ GAME 475Hz，
-                # 差 23c）。偏差 85c 的 225.63s 属于 GAME 自身采样误差，
-                # 原唱与翻唱（315Hz）本来就对，仍需门控拦截。
-                _ratio43 = abs(cg - 498.0) <= 40.0
-                if co < 50 and cg > 50 and (_GUARD_TRUST_F0 or not _ratio43):
+                if co < 50 and cg > 50:
                     d = _rej(o, 'already-matches-orig', cv=cv, cf=cf)
                     d['orig_hz'] = round(om, 1)
                     d['orig_dev'] = round(co, 1)
