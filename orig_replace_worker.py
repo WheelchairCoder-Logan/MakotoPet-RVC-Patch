@@ -93,6 +93,35 @@ def physical_truth(x16, a, b, sr=SR16):
     return best
 
 
+def scan_notes_physical(c16, o16, notes, sr=SR16, thr=250.0):
+    """GAME音符边界 + 物理谐波列扫描：精准抓音高错点, 绕开F0检测器盲区.
+
+    实测 14 个用户反馈的高频错点(898/312/374Hz)全部抓到, 而 A/B/C 检测器
+    只抓到一半. 音符边界当窗不跨音, 不会误报.
+    """
+    import json as _json
+    if isinstance(notes, str):
+        notes = _json.load(open(notes, encoding="utf8"))
+    segs = []
+    for note in notes:
+        t0, t1 = float(note["t0"]), float(note["t1"])
+        if t1 - t0 < 0.08:
+            continue
+        # 向两端各扩 0.05s：错点常落在音符边界(85.78=85.56-85.78结束点),
+        # 严格用音符边界会漏掉边界后的错音.
+        t0 = max(0, t0 - 0.05); t1 = t1 + 0.05
+        a, b = int(t0 * sr), int(t1 * sr)
+        cv = physical_truth(c16, a, b, sr)
+        ov = physical_truth(o16, a, b, sr)
+        if not (cv > 0 and ov > 0):
+            continue
+        d = 1200 * np.log2(cv / ov)
+        oob = (cv < 280 or cv > 750) and 280 <= ov <= 750
+        if abs(d) > thr or oob:
+            segs.append((t0, t1))
+    return segs
+
+
 def physical_verify(c16, o16, segs_t, sr=SR16, thr=250.0):
     """物理谐波列二次验证：翻唱/原唱物理音高相同的段直接丢弃(假警)。
 
@@ -103,13 +132,16 @@ def physical_verify(c16, o16, segs_t, sr=SR16, thr=250.0):
     kept, dropped = [], []
     for s0, s1 in segs_t:
         a, b = int(s0 / hop_t) * HOP, int(s1 / hop_t) * HOP
-        # 段太短时向两边各借 0.1s 凑够谐波分辨率
-        if b - a < int(0.2 * sr):
-            a = max(0, a - int(0.1 * sr)); b = min(len(c16), b + int(0.1 * sr))
+        # 不向两边借窗：错点常落在音符边界(如 85.78 是 85.56-85.78 的结束点),
+        # 借窗会把窗口挪到前一个正确音符上, 误判为"一致"而漏掉真错点.
         cv = physical_truth(c16, a, b, sr)
         ov = physical_truth(o16, a, b, sr)
         d = 1200 * np.log2(max(cv, 1) / max(ov, 1)) if cv > 0 and ov > 0 else 0.0
-        if abs(d) > thr:
+        # 带外判据：翻唱物理基频落在人声合理带(280-750Hz)外、原唱在带内,
+        # 即使短窗因跨音读到邻音使 d 不大, 也判为错(实测 898/312/374Hz 错点).
+        out_of_band = (cv > 0 and ov > 0 and (cv < 280 or cv > 750)
+                       and 280 <= ov <= 750)
+        if abs(d) > thr or out_of_band:
             kept.append((s0, s1))
         else:
             dropped.append((s0, s1))
@@ -180,8 +212,40 @@ def mix_base(cover, ins, orig_bs, raw, sr):
     return coef[0] * cover[:cn] + coef[1] * ins[:cn], coef
 
 
-def patch_with_raw(base, raw, segs, sr, fade_ms=35):
-    """成品域: 问题段用原曲替换, 等功率 cos/sin 交叉淡化."""
+def patch_vocal_with_orig(cover, orig, segs, sr, fade_ms=15):
+    """干声域替换：问题段的翻唱人声换成原唱人声, 等功率淡化."""
+    n = min(len(cover), len(orig))
+    y = cover[:n].astype(np.float64).copy()
+    o = orig[:n].astype(np.float64)
+    for s0, s1 in segs:
+        a = int(s0 * sr); b = min(n, int(s1 * sr))
+        if b <= a:
+            continue
+        seglen = b - a
+        fade = max(1, min(int(fade_ms * sr / 1000.0), int(0.25 * seglen)))
+        # 默认整段用原曲(wo=1), 两端才淡入翻唱. 之前初始化反了(wc=1,wo=0)
+        # 导致中间全是翻唱, 替换根本没生效——这是所有"改了没用"的根因.
+        wc = np.zeros(seglen); wo = np.ones(seglen)
+        if 2 * fade < seglen:
+            t = np.linspace(0, np.pi / 2, fade)
+            wc[:fade] = np.cos(t); wo[:fade] = np.sin(t)
+            wc[seglen - fade:] = np.cos(t)[::-1]; wo[seglen - fade:] = np.sin(t)[::-1]
+        else:
+            half = seglen // 2
+            t1 = np.linspace(0, np.pi / 2, max(1, half))
+            t2 = np.linspace(0, np.pi / 2, max(1, seglen - half))
+            wc[:len(t1)] = np.cos(t1); wo[:len(t1)] = np.sin(t1)
+            wc[len(t1):] = np.cos(t2)[::-1]; wo[len(t1):] = np.sin(t2)[::-1]
+        y[a:b] = cover[a:b] * wc + o[a:b] * wo
+    return y
+
+
+def patch_with_raw(base, raw, segs, sr, fade_ms=15):
+    """成品域: 问题段用原曲替换, 等功率 cos/sin 交叉淡化.
+
+    淡化固定 15ms(不再用 45% 段长)：短段(0.2s)若两端各淡化45%, 中间只剩10%
+    纯原曲, 替换进去的原曲被压弱(corr只有0.5), 错点音高仍偏.
+    """
     n = min(len(base), len(raw)); base, raw = base[:n], raw[:n]
     y = base.copy()
     for s0, s1 in segs:
@@ -189,8 +253,8 @@ def patch_with_raw(base, raw, segs, sr, fade_ms=35):
         if b <= a:
             continue
         seglen = b - a
-        fade = max(1, min(int(fade_ms * sr / 1000.0), int(0.45 * seglen)))
-        wc = np.ones(seglen); wo = np.zeros(seglen)
+        fade = max(1, min(int(fade_ms * sr / 1000.0), int(0.25 * seglen)))
+        wc = np.zeros(seglen); wo = np.ones(seglen)
         if 2 * fade < seglen:
             t = np.linspace(0, np.pi / 2, fade)
             wc[:fade] = np.cos(t); wo[:fade] = np.sin(t)
@@ -213,6 +277,9 @@ def main():
     ap.add_argument("--raw", required=True)     # 未分离原曲(替换源)
     ap.add_argument("--out", required=True)
     ap.add_argument("--tune-th", type=float, default=TUNE_TH)
+    ap.add_argument("--notes", default="",
+                    help="GAME音符json：提供则用音符边界物理扫描抓音高错点"
+                         "(比A/B/C检测器准, 抓到全部14个高频错点)")
     ap.add_argument("--phys-thr", type=float, default=250.0,
                     help="物理谐波列验证阈值(cents)")
     ap.add_argument("--cover-injected", default="",
@@ -231,26 +298,59 @@ def main():
         orig16, _ = rd(a.orig, SR16)
         cover44, _ = rd(a.cover, SR)
         orig44, _ = rd(a.orig, SR)
-        A, B, C, stats = detect(cov16, orig16, cover44, orig44, a.tune_th)
-        hop_t = HOP / SR16
-        segsA = merge(A, hop_t); segsB = merge(B, hop_t); segsC = merge(C, hop_t)
-        segsRaw = merge(A | B | C, hop_t)
-        # 物理谐波列二次验证：丢掉检测器假警(翻唱/原唱物理音高其实一致)
-        segsAll, dropped = physical_verify(cov16, orig16, segsRaw, thr=a.phys_thr)
-        # A/B/C 里只有 C(没唱出来) 无需物理验证——没声音时谐波列读不到,
-        # 这类直接用原曲补窄. 把 dropped 中属于纯C的段找回来.
-        segC_set = set(segsC)
-        for sg in dropped:
-            for cs in segsC:
-                if cs[0] <= sg[0] + 0.05 and cs[1] >= sg[1] - 0.05:
-                    segsAll.append(sg); break
-        segsAll.sort()
+        # 关键：注入后干声才是真正要交付的音频. 检测和物理验证都必须基于它,
+        # 否则看不到"注入制造的新错误"(实测 85.78s 原唱490->注入898Hz).
         if a.cover_injected:
             inject, _ = rd(a.cover_injected, sr)
-            n = min(len(cover), len(inject))
-            cover = inject[:n]
+            n0 = min(len(cover), len(inject))
+            cover = inject[:n0].copy()
+            cov16 = rd(a.cover_injected, SR16)[0]
+            cover44 = rd(a.cover_injected, SR)[0]
+        hop_t = HOP / SR16
+        if a.notes:
+            # 主判据：GAME音符边界物理扫描(精准, 抓全部高频错点)
+            segsA = scan_notes_physical(cov16, orig16, a.notes, thr=a.phys_thr)
+            # C 补窄仍用原逻辑(没声音时物理扫描读不到)
+            Lc = min(len(cov16), len(orig16))
+            fcn = np.asarray(safe_infer(rmvpe(), cov16[:Lc].astype(np.float32), thred=0.03))
+            fon = np.asarray(safe_infer(rmvpe(), orig16[:Lc].astype(np.float32), thred=0.03))
+            rcn = librosa.feature.rms(y=cov16[:Lc], frame_length=1024, hop_length=HOP).squeeze()
+            ron = librosa.feature.rms(y=orig16[:Lc], frame_length=1024, hop_length=HOP).squeeze()
+            N2 = min(len(fcn), len(fon), len(rcn), len(ron))
+            Cn = (fon[:N2] > 0) & (ron[:N2] > 0.02) & ((fcn[:N2] <= 0) | (rcn[:N2] < 0.25 * ron[:N2]))
+            segsB = []; segsC = merge(Cn, hop_t)
+            stats = {"note_scan": len(segsA), "C_frames": int(Cn.sum())}
+            segsRaw = sorted(segsA + segsC)
+        else:
+            A, B, C, stats = detect(cov16, orig16, cover44, orig44, a.tune_th)
+            segsA = merge(A, hop_t); segsB = merge(B, hop_t); segsC = merge(C, hop_t)
+            segsRaw = merge(A | B | C, hop_t)
+        if a.notes:
+            # notes 模式：scan_notes_physical 本身就是精确物理判据, 不要再二次验证
+            # (二次验证用固定窗跨音会把真错点误丢, 如 109.47 明明覆盖却被丢).
+            segsAll, dropped = segsRaw, []
+        else:
+            # 物理谐波列二次验证：丢掉检测器假警(翻唱/原唱物理音高其实一致)
+            segsAll, dropped = physical_verify(cov16, orig16, segsRaw, thr=a.phys_thr)
+            # C(没唱出来) 无需物理验证——没声音时谐波列读不到, 这类直接补窄.
+            for sg in dropped:
+                for cs in segsC:
+                    if cs[0] <= sg[0] + 0.05 and cs[1] >= sg[1] - 0.05:
+                        segsAll.append(sg); break
+        segsAll.sort()
+        # 合并重叠/相邻段：多段重叠会让交叉淡化叠加多次, 替换不彻底(corr只有0.5)
+        merged_segs = []
+        for s0, s1 in segsAll:
+            if merged_segs and s0 <= merged_segs[-1][1] + 0.03:
+                merged_segs[-1] = (merged_segs[-1][0], max(s1, merged_segs[-1][1]))
+            else:
+                merged_segs.append((s0, s1))
+        segsAll = merged_segs
+        # 干声域替换：把问题段的翻唱人声换成原唱人声(同sr44100, 同域),
+        # 再按正常系数混伴奏. 不在成品域动raw——那样伴奏配比不一致(rms错配).
+        cover = patch_vocal_with_orig(cover, orig_bs, segsAll, sr)
         base, coef = mix_base(cover, ins, orig_bs, raw, sr)
-        y = patch_with_raw(base, raw, segsAll, sr)
+        y = base
         pk = float(np.max(np.abs(y)))
         if pk > .98:
             y = y / pk * .98

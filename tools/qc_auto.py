@@ -200,6 +200,25 @@ def main():
         target_all[a16:b16] = game_hz
         all_wins.append((w0, w1))
 
+    # GAME 硬约束：注入目标不许偏离 GAME 音符 >200c。
+    # 快速音阶处 pyworld 会跳到高次谐波(实测 BadApple 85.78s 读 898 而 GAME 490),
+    # 直接注入会把本来对的音频改坏——这正是用户听到的高频错点。
+    # GAME 三遍投票比单窗 pyworld 稳, 用它 clamp.
+    if notes:
+        clamped = 0
+        for k in range(len(target_all)):
+            tv = target_all[k]
+            if tv <= 0:
+                continue
+            t = k * HOP / SR16
+            for o in notes:
+                if o["t0"] <= t <= o["t1"] and o["hz"] > 0 and (o["t1"] - o["t0"]) <= 0.8:
+                    if abs(cents_vec(np.array([tv]), np.array([o["hz"]]))[0]) > 200:
+                        target_all[k] = o["hz"]
+                        clamped += 1
+                    break
+        print("[qc_auto] GAME 约束夹紧 %d 帧" % clamped, flush=True)
+
     def _quantize(inj):
         fm = 1127 * np.log1p(inj / 700)
         fm[fm > 0] = (fm[fm > 0] - f0_min) * 254 / (f0_max - f0_min) + 1
