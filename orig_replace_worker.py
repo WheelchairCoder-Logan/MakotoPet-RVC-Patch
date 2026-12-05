@@ -119,7 +119,12 @@ def scan_notes_physical(c16, o16, notes, sr=SR16, thr=250.0):
             continue
         d = 1200 * np.log2(cv / ov)
         oob = (cv < 280 or cv > 750) and 280 <= ov <= 750
-        if not (abs(d) > thr or oob):
+        # GAME 硬判据: 注入后物理音高偏离 GAME 目标>400c = 注入失败, 必须替换.
+        # 这类极短音的原唱分离轨自身谐波也错(86.45 原唱读798而GAME426),
+        # 靠翻唱vs原唱比较永远判不出来; GAME 三遍投票比单窗谐波可靠.
+        g = float(note.get("hz", 0))
+        game_fail = g > 0 and abs(1200 * np.log2(cv / g)) > 400
+        if not (abs(d) > thr or oob or game_fail):
             continue
         # 复核: 密滑 50ms 窗多数投票. 整音符长窗召回会把"注入已修好"的段
         # 也召回(31s 注入后494贴原唱494, 但长窗因跨音判错), 用密集短窗
@@ -134,7 +139,7 @@ def scan_notes_physical(c16, o16, notes, sr=SR16, thr=250.0):
                     ok += 1
                 else:
                     bad += 1
-        if ok >= 3 and ok > bad * 1.5:
+        if not game_fail and ok >= 3 and ok > bad * 1.5:
             continue   # 多数窗唱对 -> 不替换
         segs.append((t0, t1))
     return segs

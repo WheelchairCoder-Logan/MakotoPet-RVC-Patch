@@ -55,7 +55,7 @@ def cents_vec(a, b):
         return 1200.0 * np.log2(np.maximum(a, 1e-6) / np.maximum(b, 1e-6))
 
 
-def detect_jitter_windows(rmvpe, notes, min_len=15, jitter_th=0.12, sub_win=0.15):
+def detect_jitter_windows(rmvpe, notes, rms=None, min_len=15, jitter_th=0.12, sub_win=0.15):
     """第二类问题：GAME 音符内 RMVPE 逐帧抖动（鸟之诗 31s）。
 
     pyworld 分歧检测抓不到这类——抖动是来回跳，不是稳定的 pyworld>RMVPE。
@@ -71,6 +71,17 @@ def detect_jitter_windows(rmvpe, notes, min_len=15, jitter_th=0.12, sub_win=0.15
         a, b = int(t0 * SR16 / HOP), int(t1 * SR16 / HOP)
         if b - a < nfr_sub:
             continue
+        # 盲区判据: RMVPE 有效帧<30% 但音符实际有声音 -> 原唱没被 RMVPE 读出,
+        # 这类音符抖动检测完全抓不到(RMVPE=0 无从算跳变), 必须靠 GAME 目标注入.
+        # 实测 BadApple 70.81-70.98 GAME415 却被唱成654Hz, RMVPE有效0%.
+        seg_all = rmvpe[a:b]
+        if rms is not None and len(seg_all) >= 5:
+            frac = float((seg_all > 0).mean())
+            rms_seg = rms[a:b]
+            rms_seg = rms_seg[rms_seg > 0]
+            if frac < 0.30 and len(rms_seg) and float(np.median(rms_seg)) > 0.008:
+                wins.append((t0, t1, float(o["hz"])))
+                continue
         nsub = int(np.ceil((b - a) / nfr_sub))
         edges = np.linspace(a, b, nsub + 1).astype(int)
         for si in range(nsub):
@@ -186,7 +197,11 @@ def main():
 
     # 两类问题窗口
     wins43 = detect_windows(rm, pw, min_len=int(a.min_len * SR16 / HOP))
-    winsjit = detect_jitter_windows(rm, notes) if notes else []
+    # 能量轨: 供"RMVPE静音但有声音"盲区判定
+    import librosa as _lb
+    rms_env = _lb.feature.rms(y=ov, frame_length=1024, hop_length=HOP).squeeze()
+    rms_env = np.asarray(rms_env[:len(rm)])
+    winsjit = detect_jitter_windows(rm, notes, rms=rms_env) if notes else []
     print("[qc_auto] 4:3 误读窗口 %d 个, 音符内抖动窗口 %d 个"
           % (len(wins43), len(winsjit)), flush=True)
 
