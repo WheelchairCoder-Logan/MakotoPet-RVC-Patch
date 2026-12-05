@@ -52,85 +52,23 @@ def rd(p, sr=None):
     return x, s
 
 
-def f0_of(x, chunk_sec=30.0):
-    """RMVPE F0，长音频分块推理。
-
-    RMVPE 对超长输入会静默截断（317s 单次只返回 199 帧），导致补洞
-    判据只覆盖开头几秒、后面的假人声段全部漏掉。按 30s 分块并拼接，
-    保证输出帧数与 10ms 网格对齐；块间不重叠，边界 1~2 帧的微小误差
-    不影响补洞段级判定。
-    """
-    x = np.asarray(x, dtype=np.float32)
-    if chunk_sec <= 0 or len(x) <= int(SR * chunk_sec):
-        return np.asarray(rmvpe().infer_from_audio(x, thred=0.03))
-    blk = int(SR * chunk_sec)
-    parts = []
-    for st in range(0, len(x), blk):
-        parts.append(np.asarray(rmvpe().infer_from_audio(
-            x[st:st + blk], thred=0.03)))
-    return np.concatenate(parts) if parts else np.zeros(0)
+def f0_of(x):
+    return np.asarray(rmvpe().infer_from_audio(np.asarray(x, dtype=np.float32), thred=0.03))
 
 
 def rms16(x):
     return librosa.feature.rms(y=x, frame_length=1024, hop_length=HOP).squeeze()
 
 
-def _stable_raw_f0(fr, win=30):
-    """原曲 F0 的稳定参照：局部中位 + 稳定性门控。
-
-    只在原曲基频连续稳定时才给出参照值，避免原曲自身八度误读
-    （如 BadApple 的 77Hz 误判）造成假阳性补洞。
-    """
-    n = len(fr)
-    ref = np.zeros(n)
-    ok = np.zeros(n, dtype=bool)
-    for i in range(n):
-        u = fr[max(0, i - win):min(n, i + win + 1)]
-        u = u[u > 0]
-        if len(u) >= 10:
-            ref[i] = np.median(u)
-            ok[i] = np.median(np.abs(1200 * np.log2(u / ref[i]))) < 40
-    return ref, ok
-
-
-def find_segments(fc, rc, ro, fr=None, ratio=RATIO, min_len=MIN_LEN):
-    """原曲补洞窗口。翻唱塌陷段用未分离原曲替换。
-
-    常规路径（分离正常）：翻唱 F0=0 且能量相对原唱塌陷才补。
-    回退路径（分离失败，ro 有效帧 < 5%）：bs 分离人声几乎全静音时，
-    ro 无法作能量参照，假人声段（RVC 从伴奏残留合成的跳变音）会漏补。
-    此时改用原曲 F0 作参照：原曲基频稳定、翻唱相对原曲偏高 400~1500
-    cents 且翻唱有声的帧判为假人声，纳入补洞。BadApple 等分离正常的
-    歌曲 qual 远高于阈值，走常规路径，行为与旧版逐位一致。
-    """
-    n = min(len(fc), len(rc), len(ro))
-    fc, rc, ro = fc[:n], rc[:n], ro[:n]
-    base = (fc <= 0) & (rc <= ratio * ro)
-    qual = float(np.mean(ro > 0.01))
-    mask = base
-    mode = 'normal'
-    if qual < 0.05:
-        if fr is None:
-            print('[patch] WARN: sep quality %.3f (<0.05) but no raw F0; '
-                  'fallback disabled' % qual, flush=True)
-        else:
-            fr = fr[:n]
-            ref, ok = _stable_raw_f0(fr)
-            dev = np.zeros(n)
-            m = (fc > 0) & (ref > 0) & ok
-            dev[m] = 1200 * np.log2(fc[m] / ref[m])
-            fake = (dev >= 400) & (dev <= 1500) & (rc > 0.01)
-            mask = base | fake
-            mode = 'fallback'
-            print('[patch] sep quality %.3f (<0.05): fallback to raw-F0 '
-                  'reference, %d fake-vocal frames' % (qual, int(fake.sum())),
-                  flush=True)
-    segs = []; i = 0
-    while i < n:
+def find_segments(fc, rc, ro, ratio=RATIO, min_len=MIN_LEN):
+    """翻唱 F0=0 且能量相对原唱塌陷才补；F0>0 的帧不处理。"""
+    mask = (fc <= 0) & (rc <= ratio * ro)
+    L = len(mask); segs = []; i = 0
+    while i < L:
         if not mask[i]:
             i += 1; continue
         j = i
-        while j < n and mask[j]:
+        while j < L and mask[j]:
             j += 1
         segs.append([i, j]); i = j
     return [(s, e) for s, e in segs if e - s >= min_len]
@@ -215,10 +153,8 @@ def main():
         L = min(len(cov16), len(orig16))
         cov16, orig16 = cov16[:L], orig16[:L]
         fc = f0_of(cov16); rc = rms16(cov16); ro = rms16(orig16)
-        raw16, _ = rd(a.raw, SR)
-        fr = f0_of(raw16[:len(fc) * HOP])   # 帧数 -> 16k 样本数（10ms/帧）
-        L2 = min(len(fc), len(rc), len(ro), len(fr))
-        segs = find_segments(fc[:L2], rc[:L2], ro[:L2], fr[:L2], ratio=a.ratio)
+        L2 = min(len(fc), len(rc), len(ro))
+        segs = find_segments(fc[:L2], rc[:L2], ro[:L2], ratio=a.ratio)
         wrong = sum(1 for s, e in segs if np.any(fc[s:e] > 0))
         sec = sum((e - s) * HOP / SR for s, e in segs)
 
