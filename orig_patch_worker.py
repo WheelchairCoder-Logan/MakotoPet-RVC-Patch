@@ -75,10 +75,22 @@ def find_segments(fc, rc, ro, ratio=RATIO, min_len=MIN_LEN):
 
 
 def mix_base(cover, ins, orig_bs, raw, sr):
-    """lstsq([bs人声, 伴奏] -> 原曲) 求混音系数，再作用于翻唱人声。"""
+    """lstsq([bs人声, 伴奏] -> 原曲) 求混音系数，再作用于翻唱人声。
+
+    当 orig_bs 与 ins 不是同一次分离的产物时，lstsq 无法线性重建原曲，
+    系数会退化成 [0,1]（人声被丢掉）或 [1,1]（伴奏过响）。此时回退到
+    能量平衡系数：人声 1.0、伴奏 = rms(人声)/rms(伴奏)，两者等能量。
+    """
     n = min(len(cover), len(ins), len(orig_bs), len(raw), int(30 * sr))
     A = np.column_stack([orig_bs[:n], ins[:n]])
     coef = np.linalg.lstsq(A, raw[:n], rcond=None)[0]
+    if coef[0] < 0.5 or coef[1] > 0.9:
+        # 用中段（30%~60%）而非开头 30s 算能量比：很多歌开头是前奏/弱唱，
+        # 用开头会让伴奏系数趋近 0（实测 BadApple 前 30s 人声 rms 0.012）。
+        m0, m1 = int(len(ins) * 0.3), int(len(ins) * 0.6)
+        rv = float(np.sqrt(np.mean(orig_bs[m0:m1].astype(np.float64) ** 2)))
+        ri = float(np.sqrt(np.mean(ins[m0:m1].astype(np.float64) ** 2)))
+        coef = np.array([1.0, rv / ri if ri > 1e-8 else 0.8])
     cn = min(len(cover), len(ins))
     return coef[0] * cover[:cn] + coef[1] * ins[:cn], coef
 
