@@ -33,7 +33,7 @@ from infer.rmvpe import RMVPE
 SR = 16000
 HOP = 160
 RATIO = 0.45
-MIN_LEN = 30   # 0.3s：句中 0.19-0.25s 的碎片不补，避免原唱声突然插进来
+MIN_LEN = 2
 _m = None
 
 
