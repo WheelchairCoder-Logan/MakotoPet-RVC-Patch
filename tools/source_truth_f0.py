@@ -174,6 +174,124 @@ def build_truth_curve(x16, sr16, rmvpe, notes, refuse_c=250.0, trust_c=90.0,
     return target, log
 
 
+def ref_vocal_overlay(target, ref_path, sr16=16000, thr=300.0, win=0.2,
+                      min_run=1, verbose=True):
+    """参考轨谐波兜底：GAME 长音符/幻觉导致的漏修，用参考轨真值补。
+
+    用 0.2s 短窗在参考轨（v9 黄金校准 / 等价的原唱校准轨）上求谐波真值；
+    当参考真值显著高于当前目标（>thr，4:3 方向）且连续 >=min_run 窗时，
+    把对应帧的目标改成参考真值。只向上修（4:3 误读永远是读低），不向下改。
+    """
+    import librosa as _lb
+    rx, rs = sf.read(ref_path, dtype="float32", always_2d=True)
+    rx = rx.mean(1)
+    r16 = _lb.resample(rx, orig_sr=rs, target_sr=sr16) if rs != sr16 else rx
+    hop = int(win * sr16)
+    wlen = int(0.3 * sr16)   # 0.3s 分析窗覆盖 0.2s 步长，保证衔接
+    hz_list, centers = [], []
+    N = 32768
+    F = np.fft.rfftfreq(N, 1.0 / sr16)
+    for c in range(0, len(r16) - hop, hop):
+        a = max(0, c + hop // 2 - wlen // 2)
+        b = min(len(r16), c + hop // 2 + wlen // 2)
+        if b - a < 2048:
+            hz_list.append(0.0); centers.append(c); continue
+        S = np.abs(np.fft.rfft(r16[a:b] * np.hanning(b - a), N))
+        best, bs = 0.0, -1.0
+        for f in np.arange(250, 620, 2.0):
+            sc = 0.0
+            for k, w in enumerate([1.0, 0.9, 0.7, 0.5, 0.35], 1):
+                m = (F >= f * k * 0.99) & (F <= f * k * 1.01)
+                if m.any():
+                    sc += w * float(S[m].max())
+            if sc > bs:
+                bs, best = sc, float(f)
+        hz_list.append(best); centers.append(c)
+    hz_list = np.array(hz_list)
+    # 找连续"参考真值显著高于当前目标"的窗口
+    bad = []
+    for j, c in enumerate(centers):
+        k = min(c // 160, len(target) - 1)   # centers 是16k样本位, target是10ms帧
+        tv, tg = hz_list[j], target[k]
+        if tv <= 0 or tg <= 0:
+            continue
+        ratio = tv / tg
+        # 只认 4:3 关系（1.20~1.45，对应 +315~+640c）：
+        # 参考窗同时含高低音时会选中高八度(2.0x)，那不是 4:3，必须排除。
+        if (thr <= cents(tv, tg) and 1.20 <= ratio <= 1.45
+                and 300 <= tg <= 500 and 400 <= tv <= 620):
+            bad.append(j)
+    runs = []
+    if bad:
+        s = bad[0]; p = bad[0]
+        def flush_run(s0, p0):
+            # 用整段的中位数偏差判定，避免窗口内个别帧超阈值而段整体没错
+            seg_d = []
+            for jj in range(s0, p0 + 1):
+                cc = min(centers[jj] // 160, len(target) - 1)
+                if hz_list[jj] > 0 and target[cc] > 0:
+                    seg_d.append(cents(hz_list[jj], target[cc]))
+            md = float(np.median(seg_d)) if seg_d else 0
+            strong = md >= thr
+            if p0 - s0 + 1 >= min_run and strong:
+                runs.append((s0, p0))
+            elif (p0 - s0 + 1 < min_run) and strong:
+                # 孤立单窗：偏差极大(>350c)且 4:3 比很正(1.20~1.40)时接受，
+                # 这类是持续 ~0.1s 的极短插音（实测 234.1/234.4）
+                j = s0
+                c = centers[j]
+                k = min(c // 160, len(target) - 1)
+                if (hz_list[j] > 0 and target[k] > 0
+                        and cents(hz_list[j], target[k]) > 350
+                        and 1.20 <= hz_list[j] / target[k] <= 1.40):
+                    runs.append((j, j))
+        for j in bad[1:]:
+            if j <= p + 2:   # 允许中间 1 窗未命中（短音尾部常见）
+                p = j
+            else:
+                flush_run(s, p)
+                s = p = j
+        flush_run(s, p)
+    log = []
+    for s, e in runs:
+        # 窗口区间 -> 帧区间，覆盖到相邻窗口中心
+        a = centers[s] // 160
+        b = min(len(target), (centers[e] + hop) // 160)
+        vals = [hz_list[j] for j in range(s, e + 1) if hz_list[j] > 0]
+        if not vals:
+            continue
+        hz = float(np.median(vals))
+        # 段尾延伸 0.15s：短高音后常紧跟换气(0值)或 RMVPE 掉回低音，
+        # 不延伸会让 RVC 在边界用回错 F0（实测 229.6 v9=454 唱成 322）。
+        # 段尾延伸：穿过静音帧(换气)补到下一个发声帧；遇非静音帧立即停。
+        # 这样 229.44/229.48 的静音不会切断 229.2-229.6 的高音，
+        # 而 233.8 处紧跟正常低音(356)就不会被过度延伸。
+        # 延伸：只要参考窗真值仍 ≈ 段真值(±150c) 就继续，包括静音帧和
+        # 被 RMVPE 读低的非静音帧（229.60 target=322 但 v9=454）；
+        # 参考真值变回低音(233.8 v9=356)则立即停。
+        tail = b
+        win_fr = hop // 160   # 参考窗口步长对应的帧数
+        while tail < len(target):
+            rk = min(tail // win_fr, len(hz_list) - 1)
+            rh = hz_list[rk]
+            if rh > 0 and abs(cents(rh, hz)) < 150:
+                tail += 1
+            else:
+                break
+        tail = min(tail + 1, len(target))
+        old = float(np.median(target[a:b][target[a:b] > 0])) if (target[a:b] > 0).any() else 0
+        # 静音帧也填真值：注入 F0 曲线里夹 0 会让 RVC 在静音后重新起音时
+        # 用回自己的 RMVPE（实测 229.48 一个 0 帧导致 229.6 唱成 324）。
+        target[a:tail] = hz
+        log.append({"t0": round(a * 0.01, 2), "t1": round(b * 0.01, 2),
+                    "from": round(old, 1), "to": round(hz, 1),
+                    "cents": round(cents(hz, old), 1)})
+        if verbose:
+            print("  [参考兜底] %.2f-%.2f: %.0f -> %.0f (%+.0fc)"
+                  % (a * 0.01, b * 0.01, old, hz, cents(hz, old)), flush=True)
+    return target, log
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True, help="RVC 输入人声（分离轨 16k/44.1k）")
@@ -183,6 +301,11 @@ def main():
     ap.add_argument("--rvc-root", default=HERE)
     ap.add_argument("--truth-f0-out", default="")
     ap.add_argument("--report", default="")
+    ap.add_argument("--ref-vocal", default="",
+                    help="参考校准轨（v9 黄金 / 等价原唱校准）：补 GAME 长音符"
+                         "内部漏修的 4:3 高音段")
+    ap.add_argument("--f0-from-file", default="",
+                    help="直接加载已修正的 F0 曲线 npy 转换（跳过裁决）")
     a = ap.parse_args()
 
     rvc = os.path.abspath(a.rvc_root)
@@ -196,14 +319,23 @@ def main():
 
     print("[truth] RMVPE 基准 ...", flush=True)
     rmvpe = np.asarray(pf.estimate_cover_f0(x16, rvc, device="cuda"), dtype=float)
-    target, log = build_truth_curve(x16, 16000, rmvpe, notes)
+    if a.f0_from_file:
+        target = np.load(a.f0_from_file)
+        log, ref_log = [], []
+        print("[truth] 从文件加载 F0: %s" % a.f0_from_file, flush=True)
+    else:
+        target, log = build_truth_curve(x16, 16000, rmvpe, notes)
+        ref_log = []
+        if a.ref_vocal:
+            print("[truth] 参考轨兜底 ...", flush=True)
+            target, ref_log = ref_vocal_overlay(target, a.ref_vocal)
 
     if a.truth_f0_out:
         np.save(a.truth_f0_out, target)
     if a.report:
         json.dump({"source": a.source, "notes": a.notes,
                    "changed_pct": round(100 * float((np.abs(cents(target, rmvpe)) > 100).mean()), 3),
-                   "decisions": log},
+                   "decisions": log, "ref_overlay": ref_log},
                   open(a.report, "w", encoding="utf8"), ensure_ascii=False, indent=2)
 
     # ---- 整曲一次转换，注入真值曲线 ----
