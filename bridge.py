@@ -87,6 +87,18 @@ PITCHFIX_THREADS = os.environ.get("RVC_PITCHFIX_THREADS", "0")
 PITCHFIX_TIMEOUT = int(os.environ.get("RVC_PITCHFIX_TIMEOUT", "2400"))
 PITCHFIX_CACHE   = os.environ.get("RVC_PITCHFIX_CACHE", os.path.join(now_dir, "pitchfix_cache"))
 
+# ---- 金标准闸门链路（v9 对齐）----
+# 【实验性 · 已实测更差，勿开】2026-12-06 用户实听：goldflow 版比三级流程版
+# 明显更差（全曲 98.5% 的 50ms 窗被改动，94% 的差异来自窗口级再合成而非替换）。
+# 保留代码仅供复盘，默认永久关闭；不要再设为 1 除非重构窗口级注入。
+# 开启后：pitchfix 仍跑但只用于生成 GAME 音符缓存，音频输出丢弃；
+# 随后 goldflow 用「全曲检验过的 F0 参考池」做注入（双验收），
+# 仅注入仍失败的音符才原曲替换；改动量与替换量超上限即拒绝交付。
+GOLDFLOW          = os.environ.get("RVC_GOLDFLOW", "0") in ("1", "true", "True")
+GOLDFLOW_MAX_CHANGE  = os.environ.get("RVC_GOLDFLOW_MAX_CHANGE", "15.0")
+GOLDFLOW_MAX_REPLACE = os.environ.get("RVC_GOLDFLOW_MAX_REPLACE", "5.0")
+GOLDFLOW_TIMEOUT  = int(os.environ.get("RVC_GOLDFLOW_TIMEOUT", "3600"))
+
 # ---- 原唱补洞 ----
 # 翻唱 F0=0 且能量相对原唱塌陷时，在成品域用未分离原曲替换该段并等功率淡化。
 # karaoke 人声+伴奏用于翻唱与混音；bs 人声仅作判据参照与混音系数拟合。
@@ -1556,8 +1568,10 @@ def run_task(task_id, in_path, model, f0method, f0_up_key, file_index,
                                      cwd=now_dir, env=pfenv, timeout=PITCHFIX_TIMEOUT)
                 logging.info("pitchfix worker: %s", (pfr.stdout or "").strip()[-700:])
                 if pfr.returncode == 0 and os.path.exists(pf_out):
-                    final = pf_out
-                    logging.info("PITCHFIX ready -> %s", os.path.basename(pf_out))
+                    if not GOLDFLOW:
+                        final = pf_out
+                    logging.info("PITCHFIX ready -> %s (goldflow=%s)" % (
+                        os.path.basename(pf_out), GOLDFLOW))
                     try:
                         _st = json.load(open(os.path.join(
                             OUT_DIR, task_id + "_pitchfix_status.json"), encoding="utf8"))
@@ -1572,8 +1586,52 @@ def run_task(task_id, in_path, model, f0method, f0_up_key, file_index,
             except Exception as e:
                 logging.warning("pitchfix 异常（保持原翻唱轨）: %s", e)
 
+        # 金标准闸门链路：全曲 F0 参考池自动检索 → 注入（双验收）→ 严格替换 → 改动量闸门
+        # pitchfix 上面已跑，仅用于生成 GAME 音符缓存；这里从 RVC 原始轨重新开始。
+        if (GOLDFLOW and os.path.exists(final) and ins_name
+                and patch_orig_path and os.path.exists(patch_orig_path)):
+            try:
+                with _tasks_lock:
+                    _tasks[task_id]["stage"] = "goldflow"
+                    _tasks[task_id]["progress"] = 96
+                gf_out = os.path.join(OUT_DIR, task_id + "_goldflow.wav")
+                gf_worker = os.path.join(now_dir, "goldflow_worker.py")
+                if not os.path.exists(gf_worker):
+                    raise RuntimeError("缺少 goldflow_worker.py")
+                gf_ref = (patch_orig_path if os.path.exists(patch_orig_path)
+                          else vocal_path)
+                gfcmd = [RUNTIME_PYTHON, "-I", gf_worker,
+                         "--cover=" + final,
+                         "--orig-voc=" + gf_ref,
+                         "--ins=" + os.path.join(OUT_DIR, ins_name),
+                         "--raw=" + patch_orig_path,
+                         "--out=" + gf_out,
+                         "--json=" + os.path.join(OUT_DIR, task_id + "_goldflow_status.json"),
+                         "--cache-dir=" + PITCHFIX_CACHE,
+                         "--model=" + model,
+                         "--max-change-pct=" + GOLDFLOW_MAX_CHANGE,
+                         "--max-replace-pct=" + GOLDFLOW_MAX_REPLACE,
+                         "--runtime-python=" + RUNTIME_PYTHON]
+                gfenv = os.environ.copy()
+                gfenv["PATH"] = os.path.join(now_dir, "runtime") + os.pathsep + gfenv.get("PATH", "")
+                gfr = subprocess.run(gfcmd, capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace",
+                                     cwd=now_dir, env=gfenv, timeout=GOLDFLOW_TIMEOUT)
+                logging.info("goldflow worker: %s", (gfr.stdout or "").strip()[-700:])
+                if gfr.returncode == 0 and os.path.exists(gf_out):
+                    final = gf_out
+                    with _tasks_lock:
+                        _tasks[task_id]["instrumental"] = None
+                    logging.info("GOLDFLOW ready -> %s", os.path.basename(gf_out))
+                else:
+                    logging.warning("goldflow 未产出，保持 RVC 原轨: %s",
+                                    (gfr.stderr or "").strip()[-400:])
+            except Exception as e:
+                logging.warning("goldflow 异常（保持 RVC 原轨）: %s", e)
+
         # 原唱补洞：worker 内部混音 + 成品域原曲替换
-        if ORIG_PATCH and patch_orig_path and os.path.exists(patch_orig_path) and ins_name:
+        if (ORIG_PATCH and not GOLDFLOW and patch_orig_path
+                and os.path.exists(patch_orig_path) and ins_name):
             try:
                 with _tasks_lock:
                     _tasks[task_id]["stage"] = "patching"
