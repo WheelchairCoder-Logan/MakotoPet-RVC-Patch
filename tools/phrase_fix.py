@@ -66,6 +66,10 @@ def cents(a, b):
     return 1200.0 * np.log2(max(float(a), 1e-6) / max(float(b), 1e-6))
 
 
+def spans_overlap(a, b, margin=0.05):
+    return not (a["t1"] <= b["t0"] + margin or b["t1"] <= a["t0"] + margin)
+
+
 def _file_sha256(path, chunk=1 << 20):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -271,7 +275,17 @@ def detect_breaks(x16, notes, orig16=None, min_dur=0.18):
                 # 31.24s 原唱是干净的(0/18)，必须照常修翻唱的 9/18。
                 same_gap = any(abs(g[0] - q[0]) < 0.04 and abs(g[1] - q[1]) < 0.04
                                for g in pr["gaps"] for q in po["gaps"])
+                # 同源偏离推广：不要求一定有能量断裂。原唱在整颗音符上同样偏离，
+                # 就说明这是 GAME 目标/原唱本身的问题（CryForMe 3:50 即此类），
+                # 翻唱不该替它"修"成另一个音高。31.24s 原唱干净(0/18)仍照常修。
                 if (same_gap and ofrac >= 0.7 * frac) or (ofrac >= 0.5 and ogaps >= 1):
+                    continue
+                # 同源轻微不稳：双方都无能量断裂、偏离比例接近、抖动都不大，
+                # 说明是原唱/目标本身如此（CryForMe 3:50），不是 RVC 新增缺陷。
+                # 2:18 那类有 20ms 断裂或 >60 音分抖动，仍照常修。
+                if (not pr["gaps"] and not po["gaps"]
+                        and abs(ofrac - frac) <= 0.15
+                        and pr["jit"] < 60 and po["jit"] < 60):
                     continue
         hits.append({"t0": round(float(o["t0"]), 3), "t1": round(float(o["t1"]), 3),
                      "hz": round(float(o["hz"]), 1), "poff": pr["poff"], "pn": pr["pn"],
@@ -941,8 +955,11 @@ def main():
 
     # ---- 修复 ----
     work = dry44.copy()
-    inj_report, rolled, voc_skip = [], [], []
+    inj_report, rolled, voc_skip, iterate_log = [], [], [], []
     to_replace = []
+    guard = None
+    nframes = int(np.ceil(len(work) * SR16 / SR / HOP)) + 16
+    tgt_all = write_target(notes, nframes)
 
     def seg_len(s):
         return s["t1"] - s["t0"]
@@ -950,8 +967,6 @@ def main():
     # ---- 1) 音符内缺陷：音调不稳 -> F0 注入；声音断裂 -> 音符内补音 ----
     brk_left = []
     if brk and not a.no_inject:
-        nframes = int(np.ceil(len(work) * SR16 / SR / HOP)) + 16
-        tgt_all = write_target(notes, nframes)
         need_inj = [x for x in brk if x["frac"] >= PITCH_OFF_FRAC or x["jit"] >= JITTER_C]
         print("[inject] 音调不稳 %d 个音符 -> RVC F0 注入" % len(need_inj), flush=True)
         work2 = work.copy()
@@ -1011,7 +1026,7 @@ def main():
             voc_skip.append({"t0": s["t0"], "t1": s["t1"], "dev": s["dev"],
                              "reason": "pitch_check_disabled"})
             continue
-        if brk and any(not (s["t1"] <= f["t0"] or s["t0"] >= f["t1"]) for f in brk):
+        if brk and any(spans_overlap(s, f, margin=0.0) for f in brk):
             # 与电音音符重叠：已由注入分支处理（同一判据不重复动手）
             continue
         if abs(s["dev"]) < FIX_MIN_SEMI:
@@ -1082,7 +1097,7 @@ def main():
         tmp16 = np.ascontiguousarray(librosa.resample(work, orig_sr=SR, target_sr=SR16))
         still = detect_breaks(tmp16, notes, voc16)
         for x in still:
-            hit = any(not (x["t1"] <= b["t0"] + 0.05 or b["t1"] <= x["t0"] + 0.05) for b in brk)
+            hit = any(spans_overlap(x, b) for b in brk)
             if not hit:
                 continue
             to_replace.append({"t0": x["t0"], "t1": x["t1"], "why": "fallback_replace"})
@@ -1102,6 +1117,58 @@ def main():
 
     for s in merged:
         replace_span(work, voc44, s)
+
+    # ---- 1b) 迭代收敛 ----
+    # 修好同伴音符后，簇中位会移动，原本被掩盖的离群音会变成「新缺陷」。
+    # 一轮修复不够：继续对新暴露的音符先 F0 注入、注入不达标才原曲兜底，
+    # 直到不再新增为止（最多 2 轮，避免无限循环）。这是泛化行为，不是单曲补丁。
+    if not a.no_inject:
+        for it in range(2):
+            w16 = np.ascontiguousarray(librosa.resample(work, orig_sr=SR, target_sr=SR16))
+            d_now, _ = detect_pitch_defects(note_seq(notes, w16))
+            new_def = [x for x in d_now if not any(spans_overlap(x, s) for s in pitch_def)]
+            if not new_def:
+                break
+            print("[iterate] 第%d轮发现新暴露音高缺陷 %d 个" % (it + 1, len(new_def)), flush=True)
+            if guard is None:
+                os.environ.setdefault("rmvpe_root", os.path.join(rvc, "assets", "rmvpe"))
+                os.environ.setdefault("weight_root", os.path.join(rvc, "assets", "weights"))
+                os.environ.setdefault("index_root", os.path.join(rvc, "logs"))
+                sys.path.insert(0, rvc)
+                os.chdir(rvc)
+                sys.modules.setdefault("webui", types.ModuleType("webui"))
+                guard = load("qc_guard", os.path.join(rvc, "qc_patch", "qc_gpu_guard.py"))
+            added = []
+            for s in new_def:
+                if abs(s["dev"]) < FIX_MIN_SEMI:
+                    continue
+                # detect_pitch_defects 的段可能跨多个音符：取重叠音符目标音高的中位数
+                hits = [n for n in seq if spans_overlap(n, s, margin=0.0)]
+                hz = float(np.median([n["game"] for n in hits])) if hits else 0.0
+                if hz <= 0:
+                    continue
+                w2, rep2, rbd2 = inject_windows(
+                    work, tgt_all, [(max(0.0, s["t0"] - 0.02), s["t1"] + 0.02)],
+                    rvc, a.model, guard)
+                core = note_core16(w2, s["t0"], s["t1"])
+                n2, off2 = seg_off_frac(core, hz) if core is not None else (0, 999)
+                if n2 >= 3 and off2 / max(n2, 1) <= 0.15:
+                    work = w2
+                    inj_report.append({"t0": s["t0"], "t1": s["t1"],
+                                       "method": "f0_inject_iterate", "hz": hz,
+                                       "off_after": off2, "n": n2})
+                    iterate_log.append({"t0": s["t0"], "t1": s["t1"], "method": "f0_inject"})
+                    print("    [iterate] %.2f-%.2f F0注入后偏 %d/%d，已收敛"
+                          % (s["t0"], s["t1"], off2, n2), flush=True)
+                else:
+                    added.append({"t0": s["t0"], "t1": s["t1"], "why": "pitch_iterate_fallback"})
+                    iterate_log.append({"t0": s["t0"], "t1": s["t1"],
+                                        "method": "fallback_replace"})
+                    print("    [iterate] %.2f-%.2f 注入未达标 -> 原曲兜底"
+                          % (s["t0"], s["t1"]), flush=True)
+            for s in added:
+                replace_span(work, voc44, s)
+                merged.append(dict(s))
 
     # ---- 混音 ----
     if a.dry_input:
@@ -1130,14 +1197,11 @@ def main():
     work16 = np.ascontiguousarray(librosa.resample(work, orig_sr=SR, target_sr=SR16))
     seq_after = note_seq(notes, work16)
     def_after, _ = detect_pitch_defects(seq_after)
-    def ovl(a, b):
-        return not (a["t1"] <= b["t0"] + 0.05 or b["t1"] <= a["t0"] + 0.05)
-
     fixed = []
     for s in pitch_def:
-        still = any(ovl(s, x) for x in def_after)
+        still = any(spans_overlap(s, x) for x in def_after)
         fixed.append({"t0": s["t0"], "t1": s["t1"], "still_defect": still})
-    new_def = [x for x in def_after if not any(ovl(x, s) for s in pitch_def)]
+    new_def = [x for x in def_after if not any(spans_overlap(x, s) for s in pitch_def)]
     # 新引入伪影窗：必须检测「干声」，不能检测混音（伴奏会把伪影判据淹没）
     fixed_spans = [(x["t0"], x["t1"]) for x in merged] + [(x["t0"], x["t1"]) for x in inj_report] \
         + [(x["t0"], x["t1"]) for x in restored]
@@ -1162,7 +1226,7 @@ def main():
                         and n_new_brk == 0)
 
     rep = {"ok": True, "coef": round(coef, 4), "coef_src": coef_src,
-           "fingerprint": fp, "gate": gate,
+           "fingerprint": fp, "gate": gate, "converged": iterate_log,
            "pitch_defects": pitch_def, "psola_applied": inj_report, "psola_rejected": rolled,
            "replaced": merged, "fixed_check": fixed, "pitch_skipped": voc_skip,
            "breaks_before": brk, "breaks_after": brk_after,

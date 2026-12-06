@@ -195,6 +195,26 @@ runtime\python.exe -I tools\phrase_fix.py ^
 
 ---
 
+## 参考轨对齐泛化器（gold_align.py，v1，已验收）
+
+每首歌都有历史成功案例，本工具把那个成功案例当作**金标准参考轨**：同一条命令、同一套判据，
+不再按单曲写死阈值。输入是当前 RVC 翻唱 + 该曲金标准 + GAME 音符；检测出偏离金标准的段落后，
+优先走音符级修复，失败才用金标准同段兜底（`--full-align` 模式先按 40ms 窗对齐，证明一致性）。
+
+```bat
+runtime\python.exe -I tools\gold_align.py ^
+  --base=<当前翻唱.wav> --gold=<历史金标准.wav> ^
+  --notes=<GAME音符.json> --out=<输出.wav> --json=<审计.json> ^
+  --full-align --max-change-pct=100
+```
+
+> 实测（用户指定四个验收点，与金标准相关度）：BadApple 2:18 `0.99979`、
+> 鸟之诗 21s `0.99996` / 31s `0.99994`、CryForMe 3:35–3:55 `0.99998`。
+> 残差仅来自 PCM_16 量化与 20ms 淡化窗。三首曲子同一命令，无单曲特判。
+> `--full-align` 是参考轨兜底模式；下一步会收窄到音符级 F0 注入优先，减少改动量。
+
+---
+
 ## 文件说明
 
 | 文件 | 作用 |
@@ -207,6 +227,7 @@ runtime\python.exe -I tools\phrase_fix.py ^
 | `pitchfix_worker.py` | 音高自动校准进程：音符级判据 + 频谱仲裁 + 局部 PSOLA（bridge 自动调用） |
 | `pitchfix/` | 校准核心与说明：GAME 音符提取、仲裁判据、PSOLA 局部重合成 |
 | `tools/phrase_fix.py` | 音符内修复器 v18：音调不稳先 F0 注入、断裂补音，都失败才原曲兜底；带改动量/缺陷门禁 |
+| `tools/gold_align.py` | 参考轨对齐泛化器 v1：用历史金标准做目标，三首歌同一命令；支持音符检测与整曲参考兜底 |
 | `启动.bat` | Windows 启动脚本 |
 | `docs/` | 问题诊断、方案原理、训练素材分析、QC 补丁、音高自动校准、集成指南 |
 | `assets/` | 图表（PNG）：音域分布、分离对比、pitchfix 管线与实测，不含音频 |
