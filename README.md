@@ -172,7 +172,7 @@ runtime\python.exe pitchfix_worker.py --cover=翻唱.wav --orig-vocal=原唱人�
 | `RVC_PITCHFIX_GAME_MODEL` | 自动查找 | GAME ONNX 目录（含 `encoder.onnx`） |
 | `RVC_PITCHFIX_PROTECT` | 空 | 永不修改的区间，如 `199.03-199.66`（已由优音判据覆盖，一般不用） |
 | `RVC_PITCHFIX_PASSES` | `3` | GAME 提取遍数；单遍更快但音符集带随机性 |
-| `RVC_PITCHFIX_THREADS` | `0` | GAME CPU 线程；0=自动（核数//3，上限 8，负载高时减半） |
+| `RVC_PITCHFIX_THREADS` | `0` | GAME CPU 线程；0=自动（核数×2/3，上限 16，负载高时减半） |
 | `RVC_PITCHFIX_TIMEOUT` | `2400` | worker 超时（秒） |
 | `RVC_PITCHFIX_CACHE` | `pitchfix_cache/` | 音符缓存目录 |
 

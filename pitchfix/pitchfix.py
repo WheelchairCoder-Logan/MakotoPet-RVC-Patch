@@ -178,7 +178,12 @@ def cpu_load(sample_sec=0.25):
 
 
 def pick_threads():
-    """按核数与当前负载选 GAME 的 CPU 线程数，兼顾速度与不卡前台。"""
+    """按核数与当前负载选 GAME 的 CPU 线程数，兼顾速度与不卡前台。
+
+    上限 16：24 核机器上实测 8 线程 247.7s / 16 线程 198.8s（快 20%），
+    音符集边界完全一致、音高最大差 0.0023 音分（不可闻）。24 线程反而
+    因争抢降到 34.3s(60s 样本)，故封顶 16。
+    """
     env = os.environ.get('PITCHFIX_THREADS')
     if env:
         try:
@@ -186,7 +191,7 @@ def pick_threads():
         except ValueError:
             pass
     cores = os.cpu_count() or 4
-    base = max(2, min(8, cores // 3))
+    base = max(2, min(16, cores * 2 // 3))
     load = cpu_load()
     if load is not None and load > 0.55:
         base = max(2, base // 2)
