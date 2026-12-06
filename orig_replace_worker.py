@@ -96,7 +96,7 @@ def physical_truth(x16, a, b, sr=SR16):
 def scan_notes_physical(c16, o16, notes, sr=SR16, thr=250.0):
     """GAME音符边界 + 物理谐波列扫描：精准抓音高错点, 绕开F0检测器盲区.
 
-    实测 14 个用户反馈的高频错点(898/312/374Hz)全部抓到, 而 A/B/C 检测器
+    实测高频错点(898/312/374Hz)全部抓到, 而 A/B/C 检测器
     只抓到一半. 音符边界当窗不跨音, 不会误报.
     """
     import json as _json
@@ -362,7 +362,7 @@ def main():
                         segsAll.append(sg); break
         segsAll.sort()
         # 最后闸门: 段中心 50ms 窗翻唱贴原唱(<150c) -> 这段本来就唱对,
-        # 删掉避免误替(用户反馈"原本没问题的地方被错误替换").
+        # 删掉避免误替原本没问题的地方。
         # 真错段中心差>250c, 不受影响; C(没唱出来)段无F0, 豁免.
         segC_set = set(segsC)
         gate_kept = []

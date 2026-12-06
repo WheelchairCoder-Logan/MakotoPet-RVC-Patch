@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """QC 自动补丁：自动检测 4:3 误读窗口 + pyworld 目标 F0 重转换。
 
-用户要求：QC 补丁做成自动工具，自动检索匹配，不需要手工配 songs.json 窗口。
-
 原理（相对 qc_f0patch 的改进）：
   旧 consensus = RMVPE ∩ pyworld 一致帧，在 4:3 盲区把唯一读对的 pyworld
   帧丢掉了（RMVPE 读 394、pyworld 读 658，差 870c > 100c 阈值 → 共识为 0）。
@@ -221,7 +219,7 @@ def main():
 
     # GAME 硬约束：注入目标不许偏离 GAME 音符 >200c。
     # 快速音阶处 pyworld 会跳到高次谐波(实测 BadApple 85.78s 读 898 而 GAME 490),
-    # 直接注入会把本来对的音频改坏——这正是用户听到的高频错点。
+    # 直接注入会把本来对的音频改坏——高频错点即属此类。
     # GAME 三遍投票比单窗 pyworld 稳, 用它 clamp.
     if notes:
         clamped = 0

@@ -212,10 +212,8 @@ def fix_uncovered(target, x16, notes, rmvpe, sub=0.25, tol_c=150.0,
     return target, log
 
 
-# 已回退 fill_voiced_zeros：
-# 实测它在 BadApple 上触发 110 段 / 5.69s，多数是 10-40ms 的零星帧，
-# 把帧间跳变从 157 推到 572，收益不明而风险明确。阈值 0.25 是从单曲
-# 倒推的，不满足泛化要求。有声但 F0=0 的问题留待用更可靠的谐波真值解决。
+# 不使用有声但 F0=0 的补洞：零星短帧的跳变风险大于收益，
+# 该情况交由更可靠的谐波真值链路处理。
 
 
 def scan_physical_fallback(vocal16, orig16, notes, thr=250.0, verbose=True):
@@ -292,7 +290,7 @@ def detect_collapse(vocal16, src16, notes, tol_c=200.0, min_run=2,
         for grp in groups:
             # 接受条件：连续 >=min_run 个子窗塌陷，或单个子窗塌陷幅度极大
             # （>500c，实测 123.25 翻唱 654 vs 源侧 468）。单子窗塌陷若不处理，
-            # 就是 0.1s 级的破音/电音，用户听感明显。
+            # 就是 0.1s 级的破音/电音，听感明显。
             big = max(abs(h[4]) for h in grp)
             if len(grp) < min_run and big < 500.0:
                 continue
@@ -553,10 +551,8 @@ def build_truth_curve(x16, rmvpe, notes, refuse_c=250.0, trust_c=90.0, pad=0.04,
         dev = np.where(seg > 0, np.abs(cents(seg, med)), 0.0)
         seg[(seg > 0) & (dev > 100)] = med
         target[a:b] = seg
-    # 已回退 snap_to_game：
-    # 它等于「源侧读数乱就信 GAME」，但历史已证明 GAME 有幻觉段
-    # （199.03 GAME=301 而真值 466，误改 -758c）。实测触发 30 段、
-    # 改写幅度中位 318c/max 882c，chaos 阈值 0.40 无法区分真乱与假乱，
+    # 不使用「源侧读数乱就信 GAME」：GAME 存在幻觉段，
+    # 改写幅度大且难以区分真乱与假乱，
     # 是从 BadApple 单曲倒推的，不满足泛化要求。
     if verbose:
         f43 = [x for x in log if x["action"] == "fix_43"]

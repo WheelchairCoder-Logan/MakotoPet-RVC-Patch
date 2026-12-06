@@ -88,9 +88,7 @@ PITCHFIX_TIMEOUT = int(os.environ.get("RVC_PITCHFIX_TIMEOUT", "2400"))
 PITCHFIX_CACHE   = os.environ.get("RVC_PITCHFIX_CACHE", os.path.join(now_dir, "pitchfix_cache"))
 
 # ---- 金标准闸门链路（v9 对齐）----
-# 【实验性 · 已实测更差，勿开】2026-12-06 用户实听：goldflow 版比三级流程版
-# 明显更差（全曲 98.5% 的 50ms 窗被改动，94% 的差异来自窗口级再合成而非替换）。
-# 保留代码仅供复盘，默认永久关闭；不要再设为 1 除非重构窗口级注入。
+# 【实验链路】默认关闭。该链路会改动全曲大量窗口，仅保留代码备用。
 # 开启后：pitchfix 仍跑但只用于生成 GAME 音符缓存，音频输出丢弃；
 # 随后 goldflow 用「全曲检验过的 F0 参考池」做注入（双验收），
 # 仅注入仍失败的音符才原曲替换；改动量与替换量超上限即拒绝交付。

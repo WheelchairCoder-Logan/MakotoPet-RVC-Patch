@@ -4,10 +4,10 @@
 
 1. **karaoke 人声分离**（治本）：先把居中主唱从和声里分出来，避免 RMVPE 跟错声部。
 2. **补窄**（没唱出来）：先用同源素材补上断裂/过窄的短段，不急着用原曲。
-3. **音高/电音注入**（主修）：能修的音一律先做 F0 重转换或相似旋律 F0 注入，**保 mako 音色**；对应 `pitchfix/`、`qc_patch/` 与 `tools/phrase_fix.py`（v18 全自动）。
+3. **音高/电音注入**（主修）：能修的音一律先做 F0 重转换或相似旋律 F0 注入，**保 mako 音色**；对应 `tools/qc_auto.py`（自动）、`pitchfix/`、`qc_patch/` 与 `tools/phrase_fix.py`（v18 全自动）。
 4. **原曲替换兜底**（最后）：只有注入/补音确实失败的片段，才用未分离原曲在成品域替换并等功率淡化。
 
-bridge 默认自动链路是 **分离 → pitchfix → 原曲兜底**；`qc_patch/` 是手工/外部关卡，`phrase_fix.py` 是可独立运行的全自动音符内修复器，两者都排在原曲兜底之前。`goldflow` 为实验链路，默认关闭。
+bridge 默认自动链路是 **分离 → 自动 QC → pitchfix → 原曲兜底**；`qc_patch/` 是手工精修关卡，`phrase_fix.py` 是可独立运行的全自动音符内修复器，两者都排在原曲兜底之前。`goldflow` 为实验链路，默认关闭。
 
 本补丁只提供自研 Python 文件与配套文档；**不含模型权重、不含音乐音频**。需在本机已有 RVC 推理环境的基础上使用。
 
@@ -84,16 +84,28 @@ RVC 翻唱在高音区有三类典型翻车：
 
 ---
 
-## 手工 QC 音高补丁（可选增强）
+## QC 音高补丁（自动启用）
 
 高音段另一种翻车是**唱出来了但音高不稳**——F0 提取误读亚谐波导致音高在半音间跳变，听感是电音/金属声。这类问题无法靠原曲补洞解决（翻唱有声，补洞判据不触发），必须先做 F0 注入；只有注入失败的片段才落到原曲兜底。
 
-`qc_patch/` 提供一条**手工关卡**：只对听感确认的短窗口重合成 F0，窗口外逐样本不动。bridge 不会自动调用它；需要全曲自动处理时跑 `tools/phrase_fix.py`（v18）。
+### 自动 QC（`tools/qc_auto.py`，bridge 默认调用）
+
+`bridge.py` 在 RVC 翻唱轨产出后**自动**运行 `tools/qc_auto.py`，无需手工配置窗口：
+
+- **自动检索**：pyworld 与 RMVPE 在 4:3 盲区分歧 >250 音分且持续 >0.15s 的段，判为误读窗口。
+- **目标 F0**：窗口内用 pyworld 真值，pyworld 无帧时用缺口内插 / GAME 目标兜底。
+- **重合成**：只对检出的窗口注入 RVC 声码器重转换，两侧留 0.4s 余量、0.06s 交叉淡化拼回；窗口外逐样本不动。
+- **显存守护**：禁用 CUDA graph 缓存 + 分段推理 + 阶段间释放，避免长时满载触发驱动超时/蓝屏。
+
+输出 `*_qc_auto.wav` 与审计 `*_qc_auto.json`（窗口列表与总时长），随后交给 pitchfix 做音符级复核。
+
+### 手工 QC 关卡（`qc_patch/`，可选精修）
+
+需要对特定短窗口做精细控制时，`qc_patch/` 提供手工关卡：
 
 - **目标 F0 四选一**（逐窗口配置）：原唱共识 `consensus`（双提取器一致帧，听感最稳）/ 伴奏泄漏主唱 / 默认自动（共识覆盖不足才轮廓搜索借用相似旋律段）。`consensus` 强制只用共识帧、不做轮廓搜索，适合首尾音要求严格的段落。
-- **重合成**：把目标 F0 注入 RVC 自己的声码器重转换，做有声验证通过才采纳；仍失声的段才用原曲补洞兜底。
-- **QC 检测关卡**：`qc_gate.py` 自动报跑调/电音/闭嘴三类问题段供参考（有误报，需听感确认后才写进补丁窗口）。
-- **显存守护**：禁用 CUDA graph 缓存 + 分段推理 + 阶段间释放，避免长时满载触发驱动超时/蓝屏。
+- **QC 检测关卡**：`qc_gate.py` 自动报跑调/电音/闭嘴三类问题段供参考（有误报，需确认后才写进补丁窗口）。
+- **验证**：`qc_verify.py` 对比补丁前后音高/频谱。
 
 ```bat
 runtime\python.exe qc_patch\qc_gate.py <song_key>       :: 检测(参考)
@@ -103,9 +115,7 @@ runtime\python.exe qc_patch\qc_verify.py <song_key>     :: 验证前后音高/�
 
 歌曲路径、问题窗口、F0 来源在 `qc_patch/songs.json` 配置（仓库内为示例条目，需替换为实际歌曲）。完整说明见 [`qc_patch/README.md`](qc_patch/README.md)。
 
-> 与 pitchfix 的关系：两者都会改音高，但 QC 只动 `songs.json` 声明的窗口，pitchfix 只动
-> 有强证据的音符。手工同时启用时顺序为 **QC → pitchfix**（窗口级注入先做，音符级判据复核），
-> 且两者都必须在原曲兜底之前；bridge 默认只自动跑 pitchfix，不自动跑 qc_patch。
+> 与 pitchfix 的关系：两者都会改音高，顺序为 **自动 QC → pitchfix → 原曲兜底**（窗口级注入先做，音符级判据复核）。自动 QC 由 bridge 调用，手工 `qc_patch/` 关卡不自动调用。
 
 ---
 
@@ -155,6 +165,8 @@ runtime\python.exe pitchfix_worker.py --cover=翻唱.wav --orig-vocal=原唱人�
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
+| `RVC_QC_AUTO` | `1` | 自动 QC 补丁开关；0 关闭 |
+| `RVC_QC_AUTO_TIMEOUT` | `1200` | 自动 QC worker 超时（秒） |
 | `RVC_PITCHFIX` | `1` | 0 关闭该环节 |
 | `RVC_PITCHFIX_LANG` | `ja` | GAME 语言：`ja` `zh` `en` `yue` |
 | `RVC_PITCHFIX_GAME_MODEL` | 自动查找 | GAME ONNX 目录（含 `encoder.onnx`） |
@@ -235,7 +247,8 @@ runtime\python.exe -I tools\cover_gold.py ^
 | `orig_patch_worker.py` | 独立补洞进程：成品域混音 + 塌陷段原曲替换 + 等功率淡化 |
 | `orig_replace_worker.py` | 独立原曲替换进程（物理谐波/音符级判据，兜底用） |
 | `separate_worker.py` | 独立人声分离进程 |
-| `qc_patch/` | 事后 QC 音高补丁：F0 注入重转换 + 跑调/电音/闭嘴检测 + 显存守护（可选增强） |
+| `tools/qc_auto.py` | 自动 QC 补丁：自动检索 4:3 误读窗口 + pyworld 目标 F0 重转换（bridge 默认调用） |
+| `qc_patch/` | 手工 QC 精修关卡：F0 注入重转换 + 跑调/电音/闭嘴检测 + 显存守护（可选） |
 | `pitchfix_worker.py` | 音高自动校准进程：音符级判据 + 频谱仲裁 + 局部 PSOLA（bridge 自动调用） |
 | `pitchfix/` | 校准核心与说明：GAME 音符提取、仲裁判据、PSOLA 局部重合成 |
 | `tools/phrase_fix.py` | 音符内修复器 v18：音调不稳先 F0 注入、断裂补音，都失败才原曲兜底；带改动量/缺陷门禁 |

@@ -2,7 +2,7 @@
 """phrase_fix.py — 增量修复器（v18 基准，不劣于基底版）。
 
 设计原则（对齐金标准 v9 的四条属性）：
-  1. 基底不变：以用户已认可的成品为基底，只在确定有缺陷的段上改动。
+  1. 基底不变：以已确认的成品为基底，只在确定有缺陷的段上改动。
   2. 单一裁决者：音高错段用「重复段三方裁决」（同一旋律多次出现，离群者为错），
      不用 GAME 硬阈值、不用 RMVPE/pyworld 投票。
   3. 分级修复：音高错段先 F0 注入（保 mako 音色），注入失败才原曲替换；
@@ -31,7 +31,7 @@ warnings.filterwarnings("ignore")
 
 SR16, HOP, SR = 16000, 160, 44100
 C4 = 261.6255653005986
-VERSION = "v18"   # 用户实听认可的判据版本；改动判据前必须重跑全曲验收
+VERSION = "v18"   # 判据版本；改动判据前必须重跑全曲验收
 
 # 检测阈值（全部实测标定，非拍脑袋）
 OUTLIER_SEMI = 1.0     # 簇内绝对偏移离群阈值（半音）
@@ -650,8 +650,7 @@ def inject_windows(cover44, target, wins, rvc, model, guard, tol_c=INJ_TOL_C):
 
 def replace_with_peer(work, seg, peer, sr=SR, fade_ms=35):
     """用「结构相似且已唱对」的同伴乐句波形整段替换错段。
-    同一旋律、mako 同一音色、音高正确 —— 这是用户指定的修法：
-    「发现乐谱上结构相似的那一小节，然后进行替换」。
+    同一旋律、mako 同一音色、音高正确：发现乐谱上结构相似的乐句后替换。
     """
     a, b = int(seg["t0"] * sr), min(len(work), int(seg["t1"] * sr))
     pa, pb = int(peer["t0"] * sr), min(len(work), int(peer["t1"] * sr))
@@ -927,7 +926,7 @@ def main():
           % (len(art_segs), sum(x["t1"] - x["t0"] for x in art_segs),
              len(miss_segs), sum(x["t1"] - x["t0"] for x in miss_segs)), flush=True)
 
-    # 电音 = 音符内音高抖动 + 能量断裂（用户听感：音调不稳、声音断断续续）
+    # 电音 = 音符内音高抖动 + 能量断裂（音调不稳、声音断断续续）
     brk = detect_breaks(dry16, notes, voc16)
     print("[detect] 音符内缺陷(音调不稳/断裂) %d 个音符 共 %.2fs"
           % (len(brk), sum(x["t1"] - x["t0"] for x in brk)), flush=True)
@@ -1056,7 +1055,7 @@ def main():
     to_replace.extend(miss_segs)
 
     # 已存在的原曲替换段 -> 用「结构相似的 mako 乐句」换回，恢复音色统一
-    # （用户流程：先音高注入，注入不行才原曲替换；这里是对既有替换的回退）
+    # （流程：先音高注入，注入不行才原曲替换；这里是对既有替换的回退）
     restored, restore_miss = [], []
     if not a.no_restore and prev_repl:
         feats, dur, off = build_feats(seq, L)
