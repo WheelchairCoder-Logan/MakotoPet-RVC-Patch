@@ -75,6 +75,12 @@ DUMP_SEGMENTS = os.environ.get("RVC_DUMP_SEGMENTS", "1") in ("1", "true", "True"
 SEP_MODEL_ID = os.environ.get("RVC_SEP_MODEL", "karaoke-mel-roformer-10.1956")
 SEP_FORMAT   = "wav"
 
+# ---- QC 自动补丁（窗口级 F0 注入，自动检索，无需 songs.json 手工窗口）----
+# RVC 人声轨产出后先跑：自动检测 4:3 误读窗口（pyworld 与 RMVPE 分歧），
+# 窗口内用 pyworld 真值重转换；窗口外逐样本不动。跑完再交给 pitchfix 做音符级复核。
+QC_AUTO          = os.environ.get("RVC_QC_AUTO", "1") in ("1", "true", "True")
+QC_AUTO_TIMEOUT  = int(os.environ.get("RVC_QC_AUTO_TIMEOUT", "1200"))
+
 # ---- 音高自动校准（pitchfix）----
 # RVC 人声轨产出后，用音符级判据（GAME MIDI + 原唱频谱谐波仲裁）挑出确定唱错的音，
 # 只在这些位置做局部 PSOLA 重合成，其余样本逐位保留；之后才做原唱兜底混音。
@@ -1529,6 +1535,48 @@ def run_task(task_id, in_path, model, f0method, f0_up_key, file_index,
         final = process_stream(vocal_path, model, f0_up_key, f0method, file_index,
                                index_rate, resample_sr, rms_mix_rate, protect,
                                task_id, match_sr=ins_sr)
+
+        # QC 自动补丁（窗口级 F0 注入，自动检索 4:3 误读窗口，无需手工配置）：
+        # 排在 pitchfix 之前，先修确定的 4:3 段，再由 pitchfix 做音符级复核。
+        if QC_AUTO and os.path.exists(final) and os.path.exists(vocal_path):
+            try:
+                with _tasks_lock:
+                    _tasks[task_id]["stage"] = "qc_auto"
+                    _tasks[task_id]["progress"] = 92
+                qc_out = os.path.join(OUT_DIR, task_id + "_qc_auto.wav")
+                qc_worker = os.path.join(now_dir, "tools", "qc_auto.py")
+                if not os.path.exists(qc_worker):
+                    raise RuntimeError("缺少 tools/qc_auto.py")
+                qc_ref = patch_orig_path if (patch_orig_path
+                                             and os.path.exists(patch_orig_path)) else vocal_path
+                qccmd = [RUNTIME_PYTHON, "-I", qc_worker,
+                         "--orig-voc=" + qc_ref,
+                         "--cover=" + final,
+                         "--out=" + qc_out,
+                         "--model=" + model,
+                         "--rvc-root=" + now_dir,
+                         "--report=" + os.path.join(OUT_DIR, task_id + "_qc_auto.json")]
+                qcenv = os.environ.copy()
+                qcenv["PATH"] = os.path.join(now_dir, "runtime") + os.pathsep + qcenv.get("PATH", "")
+                qcr = subprocess.run(qccmd, capture_output=True, text=True,
+                                     encoding="utf-8", errors="replace",
+                                     cwd=now_dir, env=qcenv, timeout=QC_AUTO_TIMEOUT)
+                logging.info("qc_auto worker: %s", (qcr.stdout or "").strip()[-700:])
+                if qcr.returncode == 0 and os.path.exists(qc_out):
+                    final = qc_out
+                    logging.info("QC_AUTO ready -> %s", os.path.basename(qc_out))
+                    try:
+                        _qs = json.load(open(os.path.join(
+                            OUT_DIR, task_id + "_qc_auto.json"), encoding="utf8"))
+                        logging.info("QC_AUTO stats: windows=%s sec=%ss",
+                                     len(_qs.get("windows", [])), _qs.get("total_sec"))
+                    except Exception:
+                        pass
+                else:
+                    logging.warning("qc_auto 未产出，保持原翻唱轨: %s",
+                                    (qcr.stderr or "").strip()[-400:])
+            except Exception as e:
+                logging.warning("qc_auto 异常（保持原翻唱轨）: %s", e)
 
         # 音高自动校准（pitchfix）：只改确定唱错的音符，其余样本逐位保留。
         # 输入 = RVC 翻唱人声轨，参照 = 原唱分离人声（优先 bs 分离，更干净）。
