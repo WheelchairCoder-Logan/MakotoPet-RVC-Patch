@@ -195,6 +195,38 @@ runtime\python.exe -I tools\phrase_fix.py ^
 
 ---
 
+## 源头真值泛化器（cover_gold.py）
+
+这是**从原曲直接生成成品**的整曲链路，不读取任何金标准/参考成品——金标准只用于验收。
+三首歌共用同一条命令，没有单曲参数、没有手工点位。
+
+**输入**：karaoke 分离的源人声 + 伴奏 + GAME 三遍投票音符 + RVC 模型；可选 `--orig-voc`（bsr368 原唱分离轨，用于物理兜底）。
+
+**判据依据**：RMVPE、GAME、RVC 输出的 F0 会被同一个 4:3 亚谐波盲区污染，在翻唱侧找 F0 证据是自指；唯一干净的是**源侧（从未被 RVC 重塑）的谐波列**。
+
+**流程（严格按优先级）**：
+
+1. RMVPE 读源人声 → 基准 F0 曲线
+2. 逐音符在源人声上求长窗谐波真值，三方裁决：4:3 误读改写真值 / GAME 幻觉不动 / 音符内抖动用稳定真值重建（偏离须 ≥60 音分）
+3. GAME 无覆盖区用源侧谐波裁决（GAME 会按人声存在概率整段丢音符）
+4. 真值曲线注入 RVC，**整曲一次重转换**（保 mako 音色）
+5. 兜底：给 `--orig-voc` 时用 `orig_replace_worker.scan_notes_physical`——比较翻唱干声与原唱轨的物理谐波列并叠加 GAME 硬判据；不给时用源侧塌陷检测。**只有注入失败的片段才替换**
+
+```bat
+runtime\python.exe -I tools\cover_gold.py ^
+  --source=<karaoke源人声.wav> --ins=<伴奏.wav> ^
+  --orig-voc=<bsr368原唱分离轨.wav> ^
+  --notes=<GAME三遍投票音符.json> --out=<成品.wav> ^
+  --vocal-out=<干声.wav> --rvc-root=<RVC目录> --report=<审计.json>
+```
+
+> 实测（改动帧 / 兜底）：鸟之诗 7.96% / 0s、CryForMe 11.19% / 3.36s、BadApple 14.25% / 32.33s。
+> 验收点：鸟之诗 21s 贴源侧 279/276/273、31s 稳定 486–504；CryForMe 218–220s 稳定 509–549；
+> BadApple 2:18 贴合源侧，135s 由物理兜底命中 7 段、与三级流程 v14 金标准完全一致。
+> `--orig-voc` 是可选的：不给也能跑，只是 BadApple 135s 这类「源侧与 GAME 同时错」的段会漏掉。
+
+---
+
 ## 文件说明
 
 | 文件 | 作用 |
@@ -207,6 +239,7 @@ runtime\python.exe -I tools\phrase_fix.py ^
 | `pitchfix_worker.py` | 音高自动校准进程：音符级判据 + 频谱仲裁 + 局部 PSOLA（bridge 自动调用） |
 | `pitchfix/` | 校准核心与说明：GAME 音符提取、仲裁判据、PSOLA 局部重合成 |
 | `tools/phrase_fix.py` | 音符内修复器 v18：音调不稳先 F0 注入、断裂补音，都失败才原曲兜底；带改动量/缺陷门禁 |
+| `tools/cover_gold.py` | 源头真值泛化器：原曲分离轨 + GAME 音符 → 源侧谐波裁决 → 整曲 RVC 注入 → 物理兜底；不读金标准 |
 | `启动.bat` | Windows 启动脚本 |
 | `docs/` | 问题诊断、方案原理、训练素材分析、QC 补丁、音高自动校准、集成指南 |
 | `assets/` | 图表（PNG）：音域分布、分离对比、pitchfix 管线与实测，不含音频 |
